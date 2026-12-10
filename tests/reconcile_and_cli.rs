@@ -3010,10 +3010,27 @@ sys.exit(1)
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        self.run_with_stdin(args, None)
+        self.run_with_env_and_stdin(args, &[], None)
     }
 
     fn run_with_stdin(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> std::process::Output {
+        self.run_with_env_and_stdin(args, &[], stdin_bytes)
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, Option<&str>)],
+    ) -> std::process::Output {
+        self.run_with_env_and_stdin(args, extra_env, None)
+    }
+
+    fn run_with_env_and_stdin(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, Option<&str>)],
+        stdin_bytes: Option<&[u8]>,
+    ) -> std::process::Output {
         use std::io::Write;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tack"));
         cmd.args(args)
@@ -3025,6 +3042,16 @@ sys.exit(1)
                 "TACK_TEST_KIMI_RUNNING",
                 if self.kimi_running { "1" } else { "0" },
             );
+        for (key, val) in extra_env {
+            match val {
+                Some(v) => {
+                    cmd.env(key, v);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
         if stdin_bytes.is_some() {
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -5121,4 +5148,78 @@ enabled = true
     let orphan_events = orphan_log.lock().unwrap().clone();
     assert_pause_precedes(&orphan_events, "orphan:devkit:");
     assert_eq!(orphan_events.last().map(String::as_str), Some("finish"));
+}
+
+#[test]
+fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
+    let h = CliTestHarness::new();
+    create_portable_git_plugin(&h.env, "projects/hookplug", "hookplug", None, false);
+
+    let init_out = h.run(&["init", "--non-interactive"]);
+    assert!(
+        init_out.status.success(),
+        "tack init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let add_out = h.run(&["add", "~/projects/hookplug", "--non-interactive"]);
+    assert!(
+        add_out.status.success(),
+        "tack add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+
+    for extra_env in [[("NO_COLOR", Some("1"))], [("NO_COLOR", None)]] {
+        let sync_out = h.run_with_env(&["sync", "--non-interactive"], &extra_env);
+        assert!(
+            sync_out.status.success(),
+            "tack sync failed ({extra_env:?}): {}",
+            String::from_utf8_lossy(&sync_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&sync_out.stdout);
+        let stderr = String::from_utf8_lossy(&sync_out.stderr);
+        assert!(
+            stdout.contains("everything up to date") && stdout.contains("across"),
+            "expected up-to-date summary with counts ({extra_env:?}), got stdout={stdout:?}"
+        );
+        assert!(
+            !stdout.contains("\x1b[") && !stdout.contains('\r'),
+            "piped stdout must contain zero ANSI/CR noise ({extra_env:?}): {stdout:?}"
+        );
+        assert!(
+            stderr.contains("Warnings:") && stderr.contains("requires hook approval in Codex TUI"),
+            "expected grouped hook warning on stderr ({extra_env:?}), got stderr={stderr:?}"
+        );
+        assert!(
+            !stderr.contains("\x1b[") && !stderr.contains('\r'),
+            "piped stderr must contain zero ANSI/CR noise ({extra_env:?}): {stderr:?}"
+        );
+    }
+
+    let status_json_out = h.run(&["status", "--json"]);
+    assert!(
+        status_json_out.status.success(),
+        "status --json failed: {}",
+        String::from_utf8_lossy(&status_json_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&status_json_out.stdout)
+        .expect("status --json must emit valid JSON");
+    assert_eq!(parsed["rows"][0]["tack_id"], "hookplug");
+    let status_stderr = String::from_utf8_lossy(&status_json_out.stderr);
+    assert!(
+        !status_stderr.contains("\x1b[") && !status_stderr.contains('\r'),
+        "status --json stderr must contain zero spinner/ANSI noise: {status_stderr:?}"
+    );
+
+    let status_plain_out = h.run(&["status"]);
+    assert!(status_plain_out.status.success());
+    let plain_stdout = String::from_utf8_lossy(&status_plain_out.stdout);
+    let plain_stderr = String::from_utf8_lossy(&status_plain_out.stderr);
+    assert!(
+        !plain_stdout.contains("\x1b[") && !plain_stdout.contains('\r'),
+        "piped status stdout must contain zero ANSI/CR noise: {plain_stdout:?}"
+    );
+    assert!(
+        !plain_stderr.contains("\x1b[") && !plain_stderr.contains('\r'),
+        "piped status stderr must contain zero ANSI/CR noise: {plain_stderr:?}"
+    );
 }

@@ -1,8 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use clap::{ArgGroup, Args, Parser, Subcommand};
@@ -22,14 +25,18 @@ use crate::paths::{
 };
 use crate::reconcile::{
     AdapterRegistry, CellStatus, ConflictResolution, DEFAULT_BOOTSTRAP_TOML,
-    NonInteractivePromptIo, OrphanResolution, PromptIo, ReconcileContext, StatusMatrix,
-    SyncOptions, SyncReport, bootstrap_init, build_source_protection, collect_status,
-    reconcile_sync,
+    NonInteractivePromptIo, OrphanResolution, ProgressReporter, PromptIo, ReconcileContext,
+    StatusMatrix, SyncOptions, SyncReport, bootstrap_init_with_progress, build_source_protection,
+    collect_status, collect_status_with_progress, reconcile_sync_with_progress,
 };
 use crate::state::{Disposition, NativeIds, PendingOp, PluginRecord, SyncMode, TackState};
 use crate::{Result, TackError};
 
 const BACKUP_RETENTION_LIMIT: usize = 20;
+const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
+const SPINNER_CLEAR_LINE: &[u8] = b"\r\x1b[2K";
+const MAX_PROGRESS_MESSAGE_CHARS: usize = 80;
 
 /// Cross-harness coding-agent plugin synchronizer CLI.
 #[derive(Debug, Parser)]
@@ -406,6 +413,223 @@ impl<R: BufRead, W: Write> PromptIo for TermPromptIo<R, W> {
     }
 }
 
+fn no_color_absent() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|val| val.is_empty())
+}
+
+struct ProgressState {
+    prefix: String,
+    message: String,
+    frame_idx: usize,
+    paused: bool,
+    stopped: bool,
+    visible: bool,
+    color: bool,
+    last_render: Option<Instant>,
+    sink: Box<dyn Write + Send>,
+}
+
+struct TermProgressInner {
+    shared: Arc<(Mutex<ProgressState>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Animated single-line TTY stderr spinner implementing [`ProgressReporter`].
+///
+/// Becomes a zero-overhead no-op when `stderr` is not a terminal, and clears
+/// any active line cleanly on [`Self::pause`], [`Self::finish`], and [`Drop`].
+pub struct TermProgress {
+    inner: Option<TermProgressInner>,
+}
+
+impl TermProgress {
+    /// Start an animated progress spinner on `stderr` when `stderr` is a TTY.
+    pub fn stderr(prefix: &str) -> Self {
+        if !std::io::stderr().is_terminal() {
+            return Self { inner: None };
+        }
+        Self::start(
+            prefix,
+            Box::new(std::io::stderr()),
+            no_color_absent(),
+            SPINNER_TICK_INTERVAL,
+        )
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        prefix: &str,
+        sink: impl Write + Send + 'static,
+        color: bool,
+        tick_interval: Duration,
+    ) -> Self {
+        Self::start(prefix, Box::new(sink), color, tick_interval)
+    }
+
+    fn start(
+        prefix: &str,
+        sink: Box<dyn Write + Send>,
+        color: bool,
+        tick_interval: Duration,
+    ) -> Self {
+        let interval = tick_interval.max(Duration::from_millis(1));
+        let state = ProgressState {
+            prefix: prefix.to_string(),
+            message: String::new(),
+            frame_idx: 0,
+            paused: false,
+            stopped: false,
+            visible: false,
+            color,
+            last_render: None,
+            sink,
+        };
+        let shared = Arc::new((Mutex::new(state), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("tack-progress".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if guard.stopped {
+                        break;
+                    }
+                    let elapsed = guard.last_render.map(|t| t.elapsed());
+                    let due = elapsed.is_some_and(|e| e >= interval);
+                    if !guard.paused && due {
+                        render_spinner_frame(&mut guard);
+                    }
+                    let wait_for = if guard.paused {
+                        interval
+                    } else if let Some(el) = guard.last_render.map(|t| t.elapsed()) {
+                        interval.saturating_sub(el).max(Duration::from_millis(1))
+                    } else {
+                        guard.last_render = Some(Instant::now());
+                        interval
+                    };
+                    let (next_guard, _) = cvar
+                        .wait_timeout(guard, wait_for)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                }
+            })
+            .ok();
+
+        if handle.is_none() {
+            return Self { inner: None };
+        }
+        Self {
+            inner: Some(TermProgressInner { shared, handle }),
+        }
+    }
+}
+
+impl ProgressReporter for TermProgress {
+    fn update(&mut self, message: &str) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let (lock, cvar) = &*inner.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return;
+        }
+        guard.message = message.to_string();
+        let resume = guard.paused || !guard.visible;
+        guard.paused = false;
+        if resume {
+            render_spinner_frame(&mut guard);
+            cvar.notify_all();
+        }
+    }
+
+    fn pause(&mut self) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let (lock, _cvar) = &*inner.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return;
+        }
+        guard.paused = true;
+        if guard.visible {
+            clear_spinner_line(&mut guard);
+        }
+    }
+
+    fn finish(&mut self) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (lock, cvar) = &*inner.shared;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.stopped {
+                guard.stopped = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = inner.handle.take() {
+            let _ = handle.join();
+        }
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.visible {
+            clear_spinner_line(&mut guard);
+        }
+    }
+}
+
+impl Drop for TermProgress {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn render_spinner_frame(state: &mut ProgressState) {
+    let frame = SPINNER_FRAMES[state.frame_idx % SPINNER_FRAMES.len()];
+    state.frame_idx = (state.frame_idx + 1) % SPINNER_FRAMES.len();
+    let line = format_spinner_line(frame, &state.prefix, &state.message, state.color);
+    let _ = state.sink.write_all(line.as_bytes());
+    let _ = state.sink.flush();
+    state.visible = true;
+    state.last_render = Some(Instant::now());
+}
+
+fn clear_spinner_line(state: &mut ProgressState) {
+    let _ = state.sink.write_all(SPINNER_CLEAR_LINE);
+    let _ = state.sink.flush();
+    state.visible = false;
+}
+
+fn format_spinner_line(frame: &str, prefix: &str, message: &str, color: bool) -> String {
+    let styled_frame = if color {
+        format!("\x1b[36m{frame}\x1b[0m")
+    } else {
+        frame.to_string()
+    };
+    let single_line = message.replace(['\r', '\n'], " ");
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        format!("\r\x1b[2K{styled_frame} {prefix}...")
+    } else {
+        let display_msg = truncate_display(trimmed, MAX_PROGRESS_MESSAGE_CHARS);
+        format!("\r\x1b[2K{styled_frame} {prefix}... {display_msg}")
+    }
+}
+
+fn truncate_display(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.chars().count() <= max_chars {
+        Cow::Borrowed(s)
+    } else {
+        let keep = max_chars.saturating_sub(3);
+        let mut out: String = s.chars().take(keep).collect();
+        out.push_str("...");
+        Cow::Owned(out)
+    }
+}
+
 /// Execute the parsed `tack` CLI invocation and return its process [`ExitCode`].
 pub fn run_cli(cli: Cli) -> Result<ExitCode> {
     let user_home = resolve_user_home()?;
@@ -450,7 +674,21 @@ fn cmd_status(user_home: &Path, paths: &TackPaths, args: StatusArgs) -> Result<E
         adapters: &adapters,
     };
 
-    let matrix = collect_status(&ctx, doc.parsed(), &state, &args.plugin, &args.target)?;
+    let matrix = if args.json {
+        collect_status(&ctx, doc.parsed(), &state, &args.plugin, &args.target)?
+    } else {
+        let mut progress = TermProgress::stderr("Checking status");
+        let matrix = collect_status_with_progress(
+            &ctx,
+            doc.parsed(),
+            &state,
+            &args.plugin,
+            &args.target,
+            &mut progress,
+        )?;
+        progress.finish();
+        matrix
+    };
     if args.json {
         let rendered = serde_json::to_string_pretty(&matrix).map_err(|err| TackError::State {
             message: format!("failed to serialize status JSON: {err}"),
@@ -512,12 +750,14 @@ fn cmd_init(user_home: &Path, paths: &TackPaths, args: InitArgs) -> Result<ExitC
         ..Default::default()
     };
 
+    let mut progress = TermProgress::stderr("Initializing");
     let report = if args.non_interactive {
-        bootstrap_init(&ctx, &options, &mut NonInteractivePromptIo)?
+        bootstrap_init_with_progress(&ctx, &options, &mut NonInteractivePromptIo, &mut progress)?
     } else {
         let mut prompt = TermPromptIo::stdio();
-        bootstrap_init(&ctx, &options, &mut prompt)?
+        bootstrap_init_with_progress(&ctx, &options, &mut prompt, &mut progress)?
     };
+    progress.finish();
 
     if args.dry_run
         && let Some(proposed) = &report.proposed_toml
@@ -1444,12 +1684,15 @@ fn run_reconcile_sync(
         runner: &runner,
         adapters: &adapters,
     };
-    if options.non_interactive {
-        reconcile_sync(&ctx, options, &mut NonInteractivePromptIo)
+    let mut progress = TermProgress::stderr("Syncing");
+    let report = if options.non_interactive {
+        reconcile_sync_with_progress(&ctx, options, &mut NonInteractivePromptIo, &mut progress)?
     } else {
         let mut prompt = TermPromptIo::stdio();
-        reconcile_sync(&ctx, options, &mut prompt)
-    }
+        reconcile_sync_with_progress(&ctx, options, &mut prompt, &mut progress)?
+    };
+    progress.finish();
+    Ok(report)
 }
 
 fn cmd_doctor(user_home: &Path, paths: &TackPaths, args: DoctorArgs) -> Result<ExitCode> {
@@ -1899,39 +2142,242 @@ fn print_status_matrix(
 }
 
 fn print_sync_report(label: &str, report: &SyncReport) {
-    let prefix = if report.dry_run { "[dry-run] " } else { "" };
-    if report.config_saved {
-        println!("{prefix}{label}: saved tack.toml");
+    let allow_color = no_color_absent();
+    let stdout_color = allow_color && std::io::stdout().is_terminal();
+    let stderr_color = allow_color && std::io::stderr().is_terminal();
+    let (stdout_text, stderr_text) =
+        render_sync_report_streams(label, report, stdout_color, stderr_color);
+    if !stdout_text.is_empty() {
+        print!("{stdout_text}");
     }
-    if report.actions.is_empty() && report.warnings.is_empty() && !report.has_errors() {
-        println!("{prefix}{label}: everything up to date");
+    if !stderr_text.is_empty() {
+        eprint!("{stderr_text}");
     }
-    for action in &report.actions {
-        let status = if action.error.is_some() {
-            "error"
-        } else if report.dry_run {
-            "plan"
-        } else if action.applied {
-            "ok"
+}
+
+/// Render a [`SyncReport`] into `(stdout_text, stderr_text)` with optional ANSI styling.
+pub fn render_sync_report(label: &str, report: &SyncReport, color: bool) -> (String, String) {
+    render_sync_report_streams(label, report, color, color)
+}
+
+fn render_sync_report_streams(
+    label: &str,
+    report: &SyncReport,
+    stdout_color: bool,
+    stderr_color: bool,
+) -> (String, String) {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let mut err = String::new();
+
+    let title = report_label_title(label);
+    let past_prefix = report_label_past_prefix(label);
+    let applied_count = report
+        .actions
+        .iter()
+        .filter(|a| a.applied && a.error.is_none())
+        .count();
+    let planned_count = report.actions.iter().filter(|a| a.error.is_none()).count();
+    let scope_paren = format_scope_paren(report.plugin_count, report.target_count, stdout_color);
+    let action_target_count = if report.target_count > 0 {
+        report.target_count
+    } else {
+        report
+            .actions
+            .iter()
+            .filter_map(|a| a.target_id.as_deref())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let across_targets = if action_target_count > 0 {
+        format!(
+            " across {}",
+            pluralize(action_target_count, "target", "targets")
+        )
+    } else {
+        String::new()
+    };
+    let saved_suffix = if report.config_saved {
+        " (saved tack.toml)"
+    } else {
+        ""
+    };
+
+    if report.has_errors() {
+        let sym = style_token("✗", "\x1b[31m", stdout_color);
+        let dry_tag = if report.dry_run {
+            format!("{} ", style_token("[dry-run]", "\x1b[36m", stdout_color))
         } else {
-            "skip"
+            String::new()
         };
-        println!(
-            "{prefix}[{status}] phase {}: {}",
-            action.phase, action.description
+        let count_detail = if report.dry_run {
+            format!("{} planned", pluralize(planned_count, "change", "changes"))
+        } else {
+            format!("{} applied", pluralize(applied_count, "change", "changes"))
+        };
+        let saved_note = if report.config_saved {
+            ", saved tack.toml"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{sym} {dry_tag}{title} finished with errors ({count_detail}{saved_note})"
         );
-        if let Some(err) = &action.error {
-            eprintln!("  error: {err}");
+    } else if report.dry_run {
+        if report.actions.is_empty() && !report.config_saved {
+            let sym = style_token("✔", "\x1b[32m", stdout_color);
+            let dry_tag = style_token("[dry-run]", "\x1b[36m", stdout_color);
+            let _ = writeln!(
+                out,
+                "{sym} {dry_tag} {title} complete — everything up to date{scope_paren}"
+            );
+        } else {
+            let sym = style_token("→", "\x1b[36m", stdout_color);
+            let _ = writeln!(
+                out,
+                "{sym} Dry run: {}{across_targets}{saved_suffix}",
+                pluralize(planned_count, "planned change", "planned changes")
+            );
+        }
+    } else if report.actions.is_empty() && !report.config_saved {
+        if report.proposed_toml.is_some() {
+            let sym = style_token("·", "\x1b[2m", stdout_color);
+            let _ = writeln!(out, "{sym} {title} cancelled — no files written");
+        } else {
+            let sym = style_token("✔", "\x1b[32m", stdout_color);
+            let _ = writeln!(
+                out,
+                "{sym} {title} complete — everything up to date{scope_paren}"
+            );
+        }
+    } else if applied_count == 0 && report.config_saved {
+        let sym = style_token("✔", "\x1b[32m", stdout_color);
+        let _ = writeln!(out, "{sym} {title}: saved tack.toml{scope_paren}");
+    } else if applied_count == 0 {
+        if report.proposed_toml.is_some() {
+            let sym = style_token("·", "\x1b[2m", stdout_color);
+            let _ = writeln!(out, "{sym} {title} cancelled — no files written");
+        } else {
+            let sym = style_token("·", "\x1b[2m", stdout_color);
+            let _ = writeln!(
+                out,
+                "{sym} {title} complete — 0 changes applied ({} skipped){scope_paren}",
+                report.actions.len()
+            );
+        }
+    } else {
+        let sym = style_token("✔", "\x1b[32m", stdout_color);
+        let _ = writeln!(
+            out,
+            "{sym} {past_prefix} {}{across_targets}{saved_suffix}",
+            pluralize(applied_count, "change", "changes")
+        );
+    }
+
+    for action in &report.actions {
+        let sym = if action.error.is_some() {
+            style_token("✗", "\x1b[31m", stdout_color)
+        } else if report.dry_run {
+            style_token("→", "\x1b[36m", stdout_color)
+        } else if action.applied {
+            style_token("+", "\x1b[32m", stdout_color)
+        } else {
+            style_token("·", "\x1b[2m", stdout_color)
+        };
+        let _ = writeln!(out, "  {sym} {}", action.description);
+    }
+
+    if !report.warnings.is_empty() {
+        let heading = style_token("⚠ Warnings:", "\x1b[33m", stderr_color);
+        let _ = writeln!(err, "\n{heading}");
+        for warn in &report.warnings {
+            let _ = writeln!(err, "  • {warn}");
         }
     }
-    for warn in &report.warnings {
-        eprintln!("{prefix}warning: {warn}");
+
+    let mut error_lines = Vec::new();
+    for (tid, msg) in &report.target_errors {
+        error_lines.push(format!("target `{tid}`: {msg}"));
     }
-    for (tid, err) in &report.target_errors {
-        eprintln!("{prefix}target error ({tid}): {err}");
+    for (pid, msg) in &report.plugin_errors {
+        error_lines.push(format!("plugin `{pid}`: {msg}"));
     }
-    for (pid, err) in &report.plugin_errors {
-        eprintln!("{prefix}plugin error ({pid}): {err}");
+    for action in &report.actions {
+        if let Some(msg) = &action.error {
+            error_lines.push(format!("{}: {msg}", action.description));
+        }
+    }
+    if !error_lines.is_empty() {
+        let heading = style_token("✗ Errors:", "\x1b[31m", stderr_color);
+        let _ = writeln!(err, "\n{heading}");
+        for line in error_lines {
+            let _ = writeln!(err, "  • {line}");
+        }
+    }
+
+    (out, err)
+}
+
+fn style_token<'a>(token: &'a str, ansi_prefix: &str, color: bool) -> Cow<'a, str> {
+    if color {
+        Cow::Owned(format!("{ansi_prefix}{token}\x1b[0m"))
+    } else {
+        Cow::Borrowed(token)
+    }
+}
+
+fn pluralize(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("{count} {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn format_scope_paren(plugin_count: usize, target_count: usize, color: bool) -> String {
+    if plugin_count == 0 && target_count == 0 {
+        return String::new();
+    }
+    let inner = format!(
+        "({} across {})",
+        pluralize(plugin_count, "plugin", "plugins"),
+        pluralize(target_count, "target", "targets")
+    );
+    format!(" {}", style_token(&inner, "\x1b[2m", color))
+}
+
+fn report_label_title(label: &str) -> Cow<'_, str> {
+    match label {
+        "sync" => Cow::Borrowed("Sync"),
+        "init" => Cow::Borrowed("Init"),
+        "add" => Cow::Borrowed("Add"),
+        "update" => Cow::Borrowed("Update"),
+        other => Cow::Owned(title_case_word(other)),
+    }
+}
+
+fn report_label_past_prefix(label: &str) -> Cow<'_, str> {
+    match label {
+        "sync" => Cow::Borrowed("Synced"),
+        "init" => Cow::Borrowed("Initialized —"),
+        "add" => Cow::Borrowed("Added —"),
+        "update" => Cow::Borrowed("Updated —"),
+        other => Cow::Owned(format!("{} —", title_case_word(other))),
+    }
+}
+
+fn title_case_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::new();
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => "Command".to_string(),
     }
 }
 
@@ -2703,6 +3149,353 @@ mod tests {
             rendered.contains(
                 "[0] Use remote git URL instead (https://github.com/obra/superpowers.git)"
             )
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedSink {
+        buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl SharedSink {
+        fn snapshot(&self) -> String {
+            let guard = self.buf.lock().unwrap();
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+
+        fn len(&self) -> usize {
+            self.buf.lock().unwrap().len()
+        }
+    }
+
+    impl std::io::Write for SharedSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn render_sync_report_prints_up_to_date_even_with_warnings_and_respects_color() {
+        let report = SyncReport {
+            dry_run: false,
+            proposed_toml: None,
+            config_saved: false,
+            plugin_count: 15,
+            target_count: 8,
+            actions: Vec::new(),
+            target_errors: BTreeMap::new(),
+            plugin_errors: BTreeMap::new(),
+            warnings: vec![
+                "target `codex` plugin `demo` requires hook approval in Codex TUI".to_string(),
+            ],
+        };
+
+        let (stdout_plain, stderr_plain) = render_sync_report("sync", &report, false);
+        assert!(
+            stdout_plain.contains("everything up to date"),
+            "stdout_plain={stdout_plain:?}"
+        );
+        assert!(
+            stdout_plain.contains("(15 plugins across 8 targets)"),
+            "stdout_plain={stdout_plain:?}"
+        );
+        assert!(
+            !stdout_plain.contains("\x1b["),
+            "plain stdout must not contain ANSI escapes: {stdout_plain:?}"
+        );
+        assert!(
+            stderr_plain.contains("Warnings:"),
+            "stderr_plain={stderr_plain:?}"
+        );
+        assert!(
+            stderr_plain
+                .contains("target `codex` plugin `demo` requires hook approval in Codex TUI"),
+            "stderr_plain={stderr_plain:?}"
+        );
+        assert!(
+            !stderr_plain.contains("\x1b["),
+            "plain stderr must not contain ANSI escapes: {stderr_plain:?}"
+        );
+
+        let (stdout_color, stderr_color) = render_sync_report("sync", &report, true);
+        assert!(
+            stdout_color.contains("\x1b["),
+            "colored stdout must contain ANSI escapes: {stdout_color:?}"
+        );
+        assert!(
+            stdout_color.contains("everything up to date"),
+            "stdout_color={stdout_color:?}"
+        );
+        assert!(
+            stderr_color.contains("\x1b["),
+            "colored stderr must contain ANSI escapes: {stderr_color:?}"
+        );
+        assert!(
+            stderr_color
+                .contains("target `codex` plugin `demo` requires hook approval in Codex TUI"),
+            "stderr_color={stderr_color:?}"
+        );
+    }
+
+    #[test]
+    fn render_sync_report_covers_dry_run_applied_config_saved_and_errors() {
+        use crate::reconcile::{ActionKind, SyncAction};
+
+        // 1. Dry-run with 0 actions
+        let dry_clean = SyncReport {
+            dry_run: true,
+            plugin_count: 3,
+            target_count: 2,
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("sync", &dry_clean, false);
+        assert!(out.contains("[dry-run]"), "{out:?}");
+        assert!(out.contains("everything up to date"), "{out:?}");
+        assert!(out.contains("(3 plugins across 2 targets)"), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+
+        // 2. Dry-run with 2 planned actions
+        let dry_planned = SyncReport {
+            dry_run: true,
+            plugin_count: 1,
+            target_count: 2,
+            actions: vec![
+                SyncAction {
+                    phase: 5,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("claude".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "would wire `demo` onto `claude` (enabled=true)".into(),
+                    applied: false,
+                    error: None,
+                },
+                SyncAction {
+                    phase: 5,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("codex".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "would wire `demo` onto `codex` (enabled=true)".into(),
+                    applied: false,
+                    error: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("sync", &dry_planned, false);
+        assert!(out.contains("Dry run:"), "{out:?}");
+        assert!(out.contains("2 planned changes"), "{out:?}");
+        assert!(out.contains('→'), "{out:?}");
+        assert!(!out.contains("phase "), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+
+        // 3. Applied 2 changes + config_saved: true across labels
+        let applied = SyncReport {
+            dry_run: false,
+            config_saved: true,
+            plugin_count: 1,
+            target_count: 2,
+            actions: vec![
+                SyncAction {
+                    phase: 5,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("claude".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "wired `demo` onto `claude` (enabled=true)".into(),
+                    applied: true,
+                    error: None,
+                },
+                SyncAction {
+                    phase: 5,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("codex".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "wired `demo` onto `codex` (enabled=true)".into(),
+                    applied: true,
+                    error: None,
+                },
+            ],
+            ..Default::default()
+        };
+        for label in ["sync", "init", "add", "update"] {
+            let (out, err) = render_sync_report(label, &applied, false);
+            assert!(out.contains("2 changes"), "{label}: {out:?}");
+            assert!(out.contains("saved tack.toml"), "{label}: {out:?}");
+            assert!(out.contains('+') || out.contains('✔'), "{label}: {out:?}");
+            assert!(!out.contains("Inited"), "{label}: {out:?}");
+            assert!(!out.contains("phase "), "{label}: {out:?}");
+            assert!(err.is_empty(), "{label}: {err:?}");
+        }
+
+        // 4. config_saved: true with 0 actions
+        let saved_only = SyncReport {
+            dry_run: false,
+            config_saved: true,
+            plugin_count: 1,
+            target_count: 2,
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("sync", &saved_only, false);
+        assert!(out.contains("saved tack.toml"), "{out:?}");
+        assert!(!out.contains("everything up to date"), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+
+        // 5. Target error + plugin error + failed action
+        let errored = SyncReport {
+            dry_run: false,
+            plugin_count: 2,
+            target_count: 2,
+            actions: vec![SyncAction {
+                phase: 5,
+                kind: ActionKind::WireSource,
+                target_id: Some("codex".into()),
+                plugin_id: Some("demo".into()),
+                description: "failed wiring `demo` onto `codex`".into(),
+                applied: false,
+                error: Some("permission denied".into()),
+            }],
+            target_errors: BTreeMap::from([("claude".into(), "corrupt settings.json".into())]),
+            plugin_errors: BTreeMap::from([("broken".into(), "missing manifest".into())]),
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("sync", &errored, false);
+        assert!(out.contains("finished with errors"), "{out:?}");
+        assert!(out.contains('✗'), "{out:?}");
+        assert!(err.contains("Errors:"), "{err:?}");
+        assert!(err.contains("corrupt settings.json"), "{err:?}");
+        assert!(err.contains("missing manifest"), "{err:?}");
+        assert!(err.contains("permission denied"), "{err:?}");
+
+        // 6. Singular counts, skipped action, cancelled init, and warnings + errors together
+        let singular_skipped = SyncReport {
+            dry_run: false,
+            plugin_count: 1,
+            target_count: 1,
+            actions: vec![SyncAction {
+                phase: 4,
+                kind: ActionKind::WireSource,
+                target_id: Some("codex".into()),
+                plugin_id: Some("demo".into()),
+                description: "skipped conflict on `codex`".into(),
+                applied: false,
+                error: None,
+            }],
+            warnings: vec!["standing warning".into()],
+            plugin_errors: BTreeMap::from([("demo".into(), "source missing".into())]),
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("sync", &singular_skipped, false);
+        assert!(out.contains("finished with errors"), "{out:?}");
+        assert!(out.contains("· skipped conflict on `codex`"), "{out:?}");
+        assert!(err.contains("⚠ Warnings:\n  • standing warning"), "{err:?}");
+        assert!(
+            err.contains("\n\n✗ Errors:\n  • plugin `demo`: source missing"),
+            "{err:?}"
+        );
+
+        let cancelled_init = SyncReport {
+            dry_run: false,
+            proposed_toml: Some("version = 1\n".into()),
+            config_saved: false,
+            plugin_count: 1,
+            target_count: 1,
+            ..Default::default()
+        };
+        let (out, err) = render_sync_report("init", &cancelled_init, false);
+        assert!(out.contains("Init cancelled — no files written"), "{out:?}");
+        assert!(!out.contains("everything up to date"), "{out:?}");
+        assert!(err.is_empty(), "{err:?}");
+    }
+
+    #[test]
+    fn term_progress_ticker_animates_pauses_and_stops_cleanly_on_drop() {
+        let sink = SharedSink::default();
+        let mut progress = TermProgress::for_test(
+            "Syncing",
+            sink.clone(),
+            false,
+            std::time::Duration::from_millis(15),
+        );
+
+        progress.update("Scanning targets (1/4: demo)...");
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        let rendered_first = sink.snapshot();
+        assert!(
+            rendered_first.contains("\r\x1b[2K"),
+            "expected clear+render sequence: {rendered_first:?}"
+        );
+        assert!(
+            rendered_first.contains("Syncing... Scanning targets (1/4: demo)..."),
+            "expected prefix and message: {rendered_first:?}"
+        );
+        let braille_seen = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+            .iter()
+            .filter(|frame| rendered_first.contains(*frame))
+            .count();
+        assert!(
+            braille_seen >= 2,
+            "expected ticker thread to advance across multiple Braille frames: {rendered_first:?}"
+        );
+
+        progress.pause();
+        let after_pause = sink.snapshot();
+        assert!(
+            after_pause.ends_with("\r\x1b[2K"),
+            "pause() must clear the active progress line: {after_pause:?}"
+        );
+        let paused_len = sink.len();
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        assert_eq!(
+            sink.len(),
+            paused_len,
+            "ticker must remain silent while paused"
+        );
+
+        progress.update("Converging targets (1/4: demo)...");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let drop_start = std::time::Instant::now();
+        drop(progress);
+        assert!(
+            drop_start.elapsed() < std::time::Duration::from_secs(1),
+            "Drop must join ticker thread promptly"
+        );
+
+        let after_drop = sink.snapshot();
+        assert!(
+            after_drop.contains("Converging targets (1/4: demo)..."),
+            "expected resumed update before drop: {after_drop:?}"
+        );
+        assert!(
+            after_drop.ends_with("\r\x1b[2K"),
+            "Drop without finish() must clear final line: {after_drop:?}"
+        );
+
+        // Colored TTY mode truncates overly long UTF-8 messages safely and finishes idempotently.
+        let colored_sink = SharedSink::default();
+        let mut colored = TermProgress::for_test(
+            "Checking status",
+            colored_sink.clone(),
+            true,
+            std::time::Duration::from_millis(15),
+        );
+        let long_utf8 = "é".repeat(120);
+        colored.update(&long_utf8);
+        colored.finish();
+        colored.finish();
+        let colored_rendered = colored_sink.snapshot();
+        assert!(
+            colored_rendered.contains("\x1b[36m"),
+            "{colored_rendered:?}"
+        );
+        assert!(colored_rendered.contains("..."), "{colored_rendered:?}");
+        assert!(
+            colored_rendered.ends_with("\r\x1b[2K"),
+            "{colored_rendered:?}"
         );
     }
 }
