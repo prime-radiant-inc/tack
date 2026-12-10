@@ -6070,3 +6070,461 @@ enabled = true
         .unwrap();
     assert_eq!(post_status, TargetStatus::Live(repo_root));
 }
+
+#[test]
+fn test_qwen_status_and_scan_honor_legacy_path_rules_and_enablement_fallback() {
+    let env = TestEnv::new();
+    let qwen_home = init_qwen_home(&env);
+    let repo = env.home.join("projects/legacy-toggle");
+    env.write_file(
+        repo.join("qwen-extension.json"),
+        r#"{"name":"legacy-toggle","version":"1.0.0"}"#,
+    );
+    env.write_file(repo.join("skills/demo/SKILL.md"), "# Demo\n");
+    let det = detect_plugin(&repo).unwrap();
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    let spec = PluginSpec::Source {
+        path: Some("~/projects/legacy-toggle".to_string()),
+        git: None,
+        rev: None,
+        subpath: None,
+        enabled: true,
+        exclude_targets: Vec::new(),
+    };
+
+    let process_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .expect("HOME must be set for Qwen legacyPathRules test");
+    let canon_home = std::fs::canonicalize(&process_home).unwrap_or(process_home);
+    let canon_home_str = canon_home.to_string_lossy().to_string();
+    let rule_base = if canon_home_str == "/" {
+        String::new()
+    } else {
+        canon_home_str.trim_end_matches('/').to_string()
+    };
+    let disable_rule = format!("!{rule_base}/*");
+    let enable_rule = format!("{rule_base}/*");
+
+    let adapter = QwenAdapter;
+    let guard = env.source_protection(vec![canon_repo.clone()]);
+    let mut backups = env.backup_session();
+    let mut state = env.new_state();
+    let runner = make_fake_qwen_runner(&env, &qwen_home);
+
+    let rec = {
+        let mut ctx = AdapterContext {
+            paths: &env.paths,
+            guard: &guard,
+            backups: &mut backups,
+            runner: &runner,
+            state: &mut state,
+            non_interactive: true,
+        };
+        adapter
+            .wire_source(&mut ctx, "qwen", &qwen_home, "legacy-toggle", &det, true)
+            .unwrap()
+    };
+    let ext_id = rec
+        .native_ids
+        .qwen_extension_id
+        .clone()
+        .expect("qwen extension id");
+    state
+        .checkpoint_record(&env.paths.state_path, "qwen", "legacy-toggle", Some(rec))
+        .unwrap();
+
+    let state_path = qwen_home.join("extension-store/state.json");
+    let enablement_path = qwen_home.join("extensions/extension-enablement.json");
+
+    // 1. Real Qwen 0.29.8 `disable --scope user`: `defaultActivation` stays `"enabled"`,
+    //    while `legacyPathRules` records `!<HOME>/*`.
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 2,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": [disable_rule.clone()]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    env.write_file(
+        &enablement_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "legacy-toggle": { "overrides": [disable_rule.clone()] }
+        }))
+        .unwrap(),
+    );
+
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Disabled,
+        "legacyPathRules `!<HOME>/*` must mark user-scope extension Disabled"
+    );
+    let scanned_disabled = adapter.scan("qwen", &qwen_home, &state).unwrap();
+    assert_eq!(scanned_disabled.len(), 1);
+    assert!(
+        !scanned_disabled[0].enabled,
+        "scan() must report enabled=false when disabled via legacyPathRules"
+    );
+
+    // 2. Ordered rules: a later `<HOME>/*` overrides an earlier `!<HOME>/*`.
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 3,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": [disable_rule.clone(), enable_rule.clone()]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo.clone())
+    );
+    assert!(adapter.scan("qwen", &qwen_home, &state).unwrap()[0].enabled);
+
+    // 3. Unrelated sibling and child path disable rules must NOT disable user scope (`$HOME`).
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 4,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": [
+                        if rule_base.is_empty() {
+                            "!/unrelated-sibling/*".to_string()
+                        } else {
+                            format!("!{rule_base}-sibling/*")
+                        },
+                        format!("!{rule_base}/nested-workspace/*")
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo.clone())
+    );
+
+    // 4. Global `!/*` rule disables user scope.
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 5,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": ["!/*"]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Disabled
+    );
+
+    // 5. `defaultActivation: "disabled"` is overridden by matching `<HOME>/*`, while exact
+    //    `workspaceOverrides[canon_home]` (`"disabled"` / `"inherit"`) takes precedence per Qwen's
+    //    `getPolicyActivation`.
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 6,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "disabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": [enable_rule.clone()]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo.clone())
+    );
+
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 7,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {
+                        canon_home_str.clone(): "disabled"
+                    },
+                    "legacyPathRules": [enable_rule.clone()]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Disabled
+    );
+
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 8,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {
+                        canon_home_str.clone(): "inherit"
+                    },
+                    "legacyPathRules": [disable_rule.clone()]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo.clone())
+    );
+
+    // 6. Fallback to `extensions/extension-enablement.json` when `extension-store/state.json` is absent.
+    std::fs::remove_file(&state_path).unwrap();
+    env.write_file(
+        &enablement_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "legacy-toggle": { "overrides": [disable_rule.clone()] }
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Disabled
+    );
+    assert!(!adapter.scan("qwen", &qwen_home, &state).unwrap()[0].enabled);
+
+    env.write_file(
+        &enablement_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "legacy-toggle": { "overrides": [disable_rule.clone(), enable_rule.clone()] }
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo.clone())
+    );
+
+    // 7. Re-wiring with `enabled = true` when disabled via `legacyPathRules` invokes
+    //    `qwen extensions enable --scope user legacy-toggle` (without editing state.json directly).
+    env.write_file_mode(
+        &state_path,
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "generation": 9,
+            "extensions": {
+                ext_id.clone(): {
+                    "name": "legacy-toggle",
+                    "artifactGeneration": 1,
+                    "defaultActivation": "enabled",
+                    "workspaceOverrides": {},
+                    "legacyPathRules": [disable_rule]
+                }
+            }
+        }))
+        .unwrap(),
+        0o600,
+    );
+    let state_path_for_runner = state_path.clone();
+    let enable_rule_for_runner = enable_rule.clone();
+    let ext_id_for_runner = ext_id.clone();
+    let reenable_runner = RecordingRunner::with_handler(move |spec, _cwd| {
+        assert_eq!(spec.program, "qwen");
+        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        assert_eq!(
+            args,
+            vec!["extensions", "enable", "--scope", "user", "legacy-toggle"]
+        );
+        std::fs::write(
+            &state_path_for_runner,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 2,
+                "generation": 10,
+                "extensions": {
+                    ext_id_for_runner.clone(): {
+                        "name": "legacy-toggle",
+                        "artifactGeneration": 1,
+                        "defaultActivation": "enabled",
+                        "workspaceOverrides": {},
+                        "legacyPathRules": [enable_rule_for_runner.clone()]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Ok(CommandOutput {
+            success: true,
+            status_code: Some(0),
+            stdout: "enabled legacy-toggle".to_string(),
+            stderr: String::new(),
+        })
+    });
+    {
+        let mut ctx = AdapterContext {
+            paths: &env.paths,
+            guard: &guard,
+            backups: &mut backups,
+            runner: &reenable_runner,
+            state: &mut state,
+            non_interactive: true,
+        };
+        adapter
+            .wire_source(&mut ctx, "qwen", &qwen_home, "legacy-toggle", &det, true)
+            .unwrap();
+    }
+    assert_eq!(
+        reenable_runner.calls().len(),
+        1,
+        "expected `qwen extensions enable --scope user` call"
+    );
+    assert_eq!(
+        adapter
+            .status(
+                "qwen",
+                &qwen_home,
+                "legacy-toggle",
+                &spec,
+                Some(&det),
+                &state
+            )
+            .unwrap(),
+        TargetStatus::Live(canon_repo)
+    );
+}

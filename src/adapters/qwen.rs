@@ -38,7 +38,8 @@ const RUNTIME_EXCLUDED_TOP_LEVEL: &[&str] = &[
 ];
 
 /// Qwen Code (`qwen`) adapter managing `<QWEN_HOME>/extensions/<native_name>/`,
-/// read-only `<QWEN_HOME>/extension-store/state.json`, and `qwen-sources/<tack_id>/`.
+/// read-only `<QWEN_HOME>/extension-store/state.json` and
+/// `<QWEN_HOME>/extensions/extension-enablement.json`, and `qwen-sources/<tack_id>/`.
 #[derive(Debug, Clone, Default)]
 pub struct QwenAdapter;
 
@@ -54,6 +55,9 @@ struct QwenInstallMetadata {
 #[derive(Debug, Default)]
 struct QwenStoreState {
     extensions: Map<String, Value>,
+    legacy_enablement: Map<String, Value>,
+    canonical_user_home: Option<String>,
+    user_home_rule_candidates: Vec<String>,
 }
 
 struct QwenStoreLookup {
@@ -73,12 +77,12 @@ impl QwenStoreState {
         if let Some(src) = source.filter(|s| !s.trim().is_empty()) {
             let primary_id = compute_qwen_extension_id(src, plugin_name);
             if let Some(entry) = self.extensions.get(&primary_id).and_then(Value::as_object) {
-                return lookup_from_entry(Some(primary_id), entry);
+                return self.lookup_from_entry(Some(primary_id), entry);
             }
             if plugin_name.is_some() {
                 let fallback_id = compute_qwen_extension_id(src, None);
                 if let Some(entry) = self.extensions.get(&fallback_id).and_then(Value::as_object) {
-                    return lookup_from_entry(Some(fallback_id), entry);
+                    return self.lookup_from_entry(Some(fallback_id), entry);
                 }
             }
         }
@@ -89,7 +93,21 @@ impl QwenStoreState {
             };
             let entry_name = entry.get("name").and_then(Value::as_str);
             if entry_name == Some(ext_name) || dir_name.is_some_and(|dn| entry_name == Some(dn)) {
-                return lookup_from_entry(Some(key.clone()), entry);
+                return self.lookup_from_entry(Some(key.clone()), entry);
+            }
+        }
+
+        for (key, val) in &self.extensions {
+            let Some(entry) = val.as_object() else {
+                continue;
+            };
+            let Some(entry_name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if entry_name.eq_ignore_ascii_case(ext_name)
+                || dir_name.is_some_and(|dn| entry_name.eq_ignore_ascii_case(dn))
+            {
+                return self.lookup_from_entry(Some(key.clone()), entry);
             }
         }
 
@@ -97,22 +115,93 @@ impl QwenStoreState {
             ext_id: source
                 .filter(|s| !s.trim().is_empty())
                 .map(|src| compute_qwen_extension_id(src, plugin_name)),
-            enabled: true,
+            enabled: self.evaluate_legacy_enablement(ext_name, dir_name),
             has_workspace_overrides: false,
         }
     }
-}
 
-fn lookup_from_entry(ext_id: Option<String>, entry: &Map<String, Value>) -> QwenStoreLookup {
-    let enabled = entry.get("defaultActivation").and_then(Value::as_str) != Some("disabled");
-    let has_workspace_overrides = entry
-        .get("workspaceOverrides")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty());
-    QwenStoreLookup {
-        ext_id,
-        enabled,
-        has_workspace_overrides,
+    fn lookup_from_entry(
+        &self,
+        ext_id: Option<String>,
+        entry: &Map<String, Value>,
+    ) -> QwenStoreLookup {
+        let enabled = self.evaluate_policy_activation(entry);
+        let has_workspace_overrides = entry
+            .get("workspaceOverrides")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+        QwenStoreLookup {
+            ext_id,
+            enabled,
+            has_workspace_overrides,
+        }
+    }
+
+    fn evaluate_policy_activation(&self, entry: &Map<String, Value>) -> bool {
+        if entry.get("versionSlot").and_then(Value::as_str).is_some() {
+            return false;
+        }
+        let exact = self.canonical_user_home.as_deref().and_then(|canon| {
+            entry
+                .get("workspaceOverrides")
+                .and_then(Value::as_object)
+                .and_then(|overrides| overrides.get(canon))
+                .and_then(Value::as_str)
+        });
+        match exact {
+            Some("enabled") => return true,
+            Some("disabled") => return false,
+            _ => {}
+        }
+
+        let mut enabled =
+            entry.get("defaultActivation").and_then(Value::as_str) != Some("disabled");
+        if exact != Some("inherit")
+            && let Some(rules) = entry.get("legacyPathRules").and_then(Value::as_array)
+        {
+            for rule in rules.iter().filter_map(Value::as_str) {
+                if let Some(rule_enabled) =
+                    match_override_rule(rule, &self.user_home_rule_candidates)
+                {
+                    enabled = rule_enabled;
+                }
+            }
+        }
+        enabled
+    }
+
+    fn evaluate_legacy_enablement(&self, ext_name: &str, dir_name: Option<&str>) -> bool {
+        let entry = self
+            .legacy_enablement
+            .get(ext_name)
+            .or_else(|| dir_name.and_then(|dn| self.legacy_enablement.get(dn)))
+            .or_else(|| {
+                self.legacy_enablement.iter().find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case(ext_name)
+                        || dir_name.is_some_and(|dn| k.eq_ignore_ascii_case(dn))
+                    {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let Some(overrides) = entry
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("overrides"))
+            .and_then(Value::as_array)
+        else {
+            return true;
+        };
+
+        let mut enabled = true;
+        for rule in overrides.iter().filter_map(Value::as_str) {
+            if let Some(rule_enabled) = match_override_rule(rule, &self.user_home_rule_candidates) {
+                enabled = rule_enabled;
+            }
+        }
+        enabled
     }
 }
 
@@ -130,7 +219,7 @@ impl TargetAdapter for QwenAdapter {
             return Ok(Vec::new());
         }
 
-        let store_state = load_qwen_store_state(&extension_store_state_path(home))?;
+        let store_state = load_qwen_store_state(home)?;
         let extensions_dir = extensions_dir_path(home);
         if !extensions_dir.is_dir() {
             return Ok(Vec::new());
@@ -223,7 +312,7 @@ impl TargetAdapter for QwenAdapter {
         }
 
         validate_identifier(tack_id, "tack plugin id")?;
-        let store_state = load_qwen_store_state(&extension_store_state_path(home))?;
+        let store_state = load_qwen_store_state(home)?;
 
         match spec {
             PluginSpec::Source { .. } => {
@@ -275,16 +364,16 @@ impl TargetAdapter for QwenAdapter {
 
         let ext_dir = extensions_dir_path(home).join(&qwen.native_name);
         let store_path = extension_store_state_path(home);
-        let store_state = load_qwen_store_state(&store_path)?;
+        let store_state = load_qwen_store_state(home)?;
         let qwen_env = vec![("QWEN_HOME".to_string(), abs_env_path(home)?)];
 
         match std::fs::symlink_metadata(&ext_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 install_local_qwen_from_staged(
                     ctx,
+                    home,
                     &qwen_env,
                     &ext_dir,
-                    &store_path,
                     &staged_source_dir,
                     &staged_source_str,
                     &canon_root,
@@ -319,9 +408,9 @@ impl TargetAdapter for QwenAdapter {
                 }
                 install_local_qwen_from_staged(
                     ctx,
+                    home,
                     &qwen_env,
                     &ext_dir,
-                    &store_path,
                     &staged_source_dir,
                     &staged_source_str,
                     &canon_root,
@@ -354,9 +443,9 @@ impl TargetAdapter for QwenAdapter {
                     }
                     install_local_qwen_from_staged(
                         ctx,
+                        home,
                         &qwen_env,
                         &ext_dir,
-                        &store_path,
                         &staged_source_dir,
                         &staged_source_str,
                         &canon_root,
@@ -380,7 +469,7 @@ impl TargetAdapter for QwenAdapter {
                     sync_qwen_workflows_real(&ext_dir, &canon_root, ctx.guard)?;
                     sync_qwen_runtime_symlinks(&ext_dir, &canon_root, ctx.guard)?;
 
-                    let post_store = load_qwen_store_state(&store_path)?;
+                    let post_store = load_qwen_store_state(home)?;
                     let post_install = read_install_metadata(&ext_dir)?;
                     let lookup = post_store.lookup(
                         post_install.as_ref().and_then(|m| m.source.as_deref()),
@@ -506,7 +595,7 @@ impl TargetAdapter for QwenAdapter {
             }
         };
 
-        let store_state = load_qwen_store_state(&extension_store_state_path(home))?;
+        let store_state = load_qwen_store_state(home)?;
         let lookup = store_state.lookup(
             install_meta.as_ref().and_then(|m| m.source.as_deref()),
             install_meta.as_ref().and_then(|m| m.plugin_name.as_deref()),
@@ -886,34 +975,187 @@ fn extension_store_state_path(home: &Path) -> PathBuf {
     home.join("extension-store/state.json")
 }
 
-fn load_qwen_store_state(path: &Path) -> Result<QwenStoreState> {
-    let Some(map) = read_optional_json_object(path)? else {
-        return Ok(QwenStoreState::default());
+fn extension_enablement_path(home: &Path) -> PathBuf {
+    extensions_dir_path(home).join("extension-enablement.json")
+}
+
+fn load_qwen_store_state(home: &Path) -> Result<QwenStoreState> {
+    let state_path = extension_store_state_path(home);
+    let extensions = match read_optional_json_object(&state_path)? {
+        None => Map::new(),
+        Some(map) => match map.get("extensions") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(obj)) => {
+                for (ext_id, val) in obj {
+                    if !val.is_object() {
+                        return Err(TackError::Config {
+                            path: Some(state_path),
+                            message: format!(
+                                "`extensions.{ext_id}` in Qwen extension-store/state.json must be a JSON object"
+                            ),
+                        });
+                    }
+                }
+                obj.clone()
+            }
+            Some(_) => {
+                return Err(TackError::Config {
+                    path: Some(state_path),
+                    message:
+                        "`extensions` in Qwen extension-store/state.json must be a JSON object"
+                            .to_string(),
+                });
+            }
+        },
     };
-    let extensions = match map.get("extensions") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(obj)) => {
-            for (ext_id, val) in obj {
-                if !val.is_object() {
-                    return Err(TackError::Config {
-                        path: Some(path.to_path_buf()),
-                        message: format!(
-                            "`extensions.{ext_id}` in Qwen extension-store/state.json must be a JSON object"
-                        ),
-                    });
+    let legacy_enablement =
+        read_optional_json_object(&extension_enablement_path(home))?.unwrap_or_default();
+    let (canonical_user_home, user_home_rule_candidates) = resolve_user_home_candidates(home);
+    Ok(QwenStoreState {
+        extensions,
+        legacy_enablement,
+        canonical_user_home,
+        user_home_rule_candidates,
+    })
+}
+
+fn resolve_user_home_candidates(qwen_home: &Path) -> (Option<String>, Vec<String>) {
+    let user_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            qwen_home
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+    let Some(raw_home) = user_home else {
+        return (None, Vec::new());
+    };
+    resolve_candidates_from_user_home(&raw_home)
+}
+
+fn resolve_candidates_from_user_home(raw_home: &Path) -> (Option<String>, Vec<String>) {
+    let lexical = abs_env_path(raw_home).unwrap_or_else(|_| raw_home.to_path_buf());
+    let canonical = std::fs::canonicalize(&lexical)
+        .ok()
+        .or_else(|| canonicalize_or_normalize(&lexical).ok())
+        .unwrap_or_else(|| lexical.clone());
+
+    let canonical_user_home = canonical.to_str().map(str::to_string);
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(norm_lex) = normalize_rule_path(&lexical) {
+        candidates.push(norm_lex);
+    }
+    if let Some(norm_canon) = normalize_rule_path(&canonical)
+        && !candidates.contains(&norm_canon)
+    {
+        candidates.push(norm_canon);
+    }
+    (canonical_user_home, candidates)
+}
+
+fn normalize_rule_path(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let mut normalized = raw.replace('\\', "/");
+    if !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    if !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    Some(normalized)
+}
+
+fn match_override_rule(rule: &str, candidates: &[String]) -> Option<bool> {
+    let (is_disable, glob) = match rule.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, rule),
+    };
+    if glob.is_empty() {
+        return None;
+    }
+    if candidates
+        .iter()
+        .any(|candidate| qwen_glob_matches(glob, candidate))
+    {
+        Some(!is_disable)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QwenGlobToken {
+    Byte(u8),
+    SlashStar,
+    Star,
+}
+
+/// Match a Qwen `Override` glob pattern against a normalized rule path using the exact
+/// `(\/?)\*` -> `($1.*)?` semantics of Qwen Code's `globToRegex`.
+fn qwen_glob_matches(glob: &str, target: &str) -> bool {
+    let gbytes = glob.as_bytes();
+    let mut tokens = Vec::with_capacity(gbytes.len());
+    let mut i = 0;
+    while i < gbytes.len() {
+        if gbytes[i] == b'/' && gbytes.get(i + 1) == Some(&b'*') {
+            tokens.push(QwenGlobToken::SlashStar);
+            i += 2;
+        } else if gbytes[i] == b'*' {
+            tokens.push(QwenGlobToken::Star);
+            i += 1;
+        } else {
+            tokens.push(QwenGlobToken::Byte(gbytes[i]));
+            i += 1;
+        }
+    }
+
+    let tbytes = target.as_bytes();
+    let n = tbytes.len();
+    let mut reachable = vec![false; n + 1];
+    reachable[0] = true;
+
+    for token in tokens {
+        let mut next = vec![false; n + 1];
+        match token {
+            QwenGlobToken::Byte(b) => {
+                for j in 0..n {
+                    if reachable[j] && tbytes[j] == b {
+                        next[j + 1] = true;
+                    }
                 }
             }
-            obj.clone()
+            QwenGlobToken::Star => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if reachable[j] {
+                        seen = true;
+                    }
+                    if seen {
+                        next[j] = true;
+                    }
+                }
+            }
+            QwenGlobToken::SlashStar => {
+                let mut slash_open = false;
+                for j in 0..=n {
+                    if reachable[j] {
+                        next[j] = true;
+                    }
+                    if slash_open {
+                        next[j] = true;
+                    }
+                    if j < n && reachable[j] && tbytes[j] == b'/' {
+                        slash_open = true;
+                    }
+                }
+            }
         }
-        Some(_) => {
-            return Err(TackError::Config {
-                path: Some(path.to_path_buf()),
-                message: "`extensions` in Qwen extension-store/state.json must be a JSON object"
-                    .to_string(),
-            });
-        }
-    };
-    Ok(QwenStoreState { extensions })
+        reachable = next;
+    }
+
+    reachable[n]
 }
 
 fn compute_qwen_extension_id(source: &str, plugin_name: Option<&str>) -> String {
@@ -1794,9 +2036,9 @@ fn warn_if_workspace_overrides(
 #[allow(clippy::too_many_arguments)]
 fn install_local_qwen_from_staged(
     ctx: &mut AdapterContext<'_>,
+    home: &Path,
     qwen_env: &[(String, PathBuf)],
     ext_dir: &Path,
-    store_path: &Path,
     staged_source_dir: &Path,
     staged_source_str: &str,
     canon_root: &Path,
@@ -1807,7 +2049,7 @@ fn install_local_qwen_from_staged(
     verify_qwen_local_install(ext_dir, staged_source_dir)?;
     sync_qwen_workflows_real(ext_dir, canon_root, ctx.guard)?;
     sync_qwen_runtime_symlinks(ext_dir, canon_root, ctx.guard)?;
-    let post_store = load_qwen_store_state(store_path)?;
+    let post_store = load_qwen_store_state(home)?;
     let post_install = read_install_metadata(ext_dir)?;
     let lookup = post_store.lookup(
         post_install.as_ref().and_then(|m| m.source.as_deref()),
@@ -1963,4 +2205,102 @@ fn optional_nonempty_str(map: &Map<String, Value>, key: &str) -> Option<String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_glob_matches_slash_star_and_boundaries() {
+        assert!(qwen_glob_matches("/*", "/home/alice/"));
+        assert!(qwen_glob_matches("/*", "/"));
+        assert!(qwen_glob_matches("/home/alice/*", "/home/alice/"));
+        assert!(qwen_glob_matches("/home/alice/*", "/home/alice/sub/dir/"));
+        assert!(!qwen_glob_matches("/home/alice/*", "/home/alice-other/"));
+        assert!(!qwen_glob_matches("/home/alice/sub/*", "/home/alice/"));
+        assert!(qwen_glob_matches("/home/alice/", "/home/alice/"));
+        assert!(!qwen_glob_matches("/home/alice/", "/home/alice/sub/"));
+        assert!(qwen_glob_matches("/a/*/b", "/a/b"));
+        assert!(qwen_glob_matches("/a/*/b", "/a/x/y/b"));
+        assert!(!qwen_glob_matches("/a/*/b", "/ab"));
+        assert!(!qwen_glob_matches("/a/*/b", "/ax/b"));
+    }
+
+    #[test]
+    fn normalize_rule_path_preserves_root_and_adds_slashes() {
+        assert_eq!(normalize_rule_path(Path::new("/")).as_deref(), Some("/"));
+        assert_eq!(
+            normalize_rule_path(Path::new("/home/alice")).as_deref(),
+            Some("/home/alice/")
+        );
+        assert_eq!(
+            normalize_rule_path(Path::new("/home/alice/")).as_deref(),
+            Some("/home/alice/")
+        );
+    }
+
+    #[test]
+    fn qwen_store_state_handles_version_slot_case_insensitive_symlink_home_and_corrupt_enablement()
+    {
+        // 1. versionSlot entries are always user-disabled even if defaultActivation is "enabled".
+        let mut extensions = Map::new();
+        extensions.insert(
+            "slot-id".to_string(),
+            serde_json::json!({
+                "name": "MyExt",
+                "versionSlot": "1.0.0",
+                "defaultActivation": "enabled",
+                "workspaceOverrides": {}
+            }),
+        );
+        extensions.insert(
+            "case-id".to_string(),
+            serde_json::json!({
+                "name": "MixedCase",
+                "defaultActivation": "enabled",
+                "workspaceOverrides": {},
+                "legacyPathRules": ["!/home/alice/*"]
+            }),
+        );
+        let store = QwenStoreState {
+            extensions,
+            legacy_enablement: serde_json::json!({
+                "LegacyOnly": { "overrides": ["!/home/alice/*"] }
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            canonical_user_home: Some("/home/alice".to_string()),
+            user_home_rule_candidates: vec!["/home/alice/".to_string()],
+        };
+        assert!(!store.lookup(None, None, "MyExt", None).enabled);
+        assert!(!store.lookup(None, None, "mixedcase", None).enabled);
+        assert!(!store.lookup(None, None, "legacyonly", None).enabled);
+
+        // 2. Symlinked home produces both lexical and canonical rule candidates.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("real-home");
+        let link_home = tmp.path().join("link-home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        let (canon_str, candidates) = resolve_candidates_from_user_home(&link_home);
+        let expected_canon = std::fs::canonicalize(&real_home).unwrap();
+        assert_eq!(canon_str.as_deref(), expected_canon.to_str());
+        assert!(candidates.contains(&normalize_rule_path(&link_home).unwrap()));
+        assert!(candidates.contains(&normalize_rule_path(&expected_canon).unwrap()));
+
+        // 3. Corrupt `extensions/extension-enablement.json` returns a path-annotated Config error.
+        let qwen_home = tmp.path().join("qwen-home");
+        let enablement_path = extension_enablement_path(&qwen_home);
+        std::fs::create_dir_all(enablement_path.parent().unwrap()).unwrap();
+        std::fs::write(&enablement_path, "{not-valid-json").unwrap();
+        let err = load_qwen_store_state(&qwen_home).unwrap_err();
+        match err {
+            TackError::Config { path, .. } => assert_eq!(path, Some(enablement_path)),
+            other => {
+                panic!("expected Config error for corrupt extension-enablement.json, got {other:?}")
+            }
+        }
+    }
 }
