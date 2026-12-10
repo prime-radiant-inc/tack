@@ -126,6 +126,10 @@ impl TestEnv {
         self.home.join(".codex-second")
     }
 
+    pub fn evener_home(&self) -> PathBuf {
+        self.home.join(".config/evener")
+    }
+
     pub fn kimi_home(&self) -> PathBuf {
         self.home.join(".kimi-code")
     }
@@ -137,6 +141,12 @@ impl TestEnv {
     pub fn init_agy(&self) -> PathBuf {
         let dir = self.agy_home();
         std::fs::create_dir_all(dir.join("config")).expect("create agy config dir");
+        dir
+    }
+
+    pub fn init_evener(&self) -> PathBuf {
+        let dir = self.evener_home();
+        std::fs::create_dir_all(dir.join("plugins")).expect("create evener plugins dir");
         dir
     }
 
@@ -163,8 +173,13 @@ impl TestEnv {
             self.claude_work_home().join("plugins"),
             self.codex_home().join("plugins"),
             self.codex_second_home().join("plugins"),
+            self.evener_home().join("plugins"),
             self.kimi_home().join("plugins"),
             self.qwen_home().join("extensions"),
+            self.paths.claude_mp_dir.clone(),
+            self.paths.codex_mp_dir.clone(),
+            self.paths.evener_mp_dir.clone(),
+            self.paths.qwen_sources_dir.clone(),
         ];
         SourceProtection::new(protected_roots, harness_managed).expect("create SourceProtection")
     }

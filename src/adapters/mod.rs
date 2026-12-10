@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod evener;
 pub mod kimi;
 pub mod qwen;
 
