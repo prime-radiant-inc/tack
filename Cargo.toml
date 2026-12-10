@@ -1,0 +1,24 @@
+[package]
+name = "tack"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Keep coding-agent plugins wired live and synchronized across harnesses"
+license = "MIT"
+repository = "https://github.com/prime-radiant-inc/tack"
+readme = "README.md"
+keywords = ["cli", "plugins", "agents", "claude", "codex"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+toml_edit = { version = "0.22", features = ["serde"] }
