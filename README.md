@@ -163,6 +163,25 @@ evener = "linear@claude-plugins-official"
 - **Per-step checkpointing and locking:** Mutating commands hold an exclusive `flock` on `~/.local/share/tack/tack.lock` and checkpoint config-scoped state after each `(target, plugin)` mutation. Read-only commands (`status`, `doctor`, `--dry-run`) perform zero writes and acquire no lock.
 - **User scope and data preservation:** Project-scoped installs stay untouched, Claude uninstalls always pass `--keep-data`, and Qwen's `extension-store/state.json` is never written directly.
 
+## Testing
+
+Run the hermetic unit and integration test suite:
+
+```bash
+cargo test
+```
+
+Run the opt-in real-CLI end-to-end test suite against locally installed coding-agent binaries (`agy`, `claude`, `codex`, `evener`, `kimi`, `qwen`) in an isolated temporary `HOME`:
+
+```bash
+cargo test --test e2e_real_harnesses -- --ignored --nocapture --test-threads=1
+```
+
+Optional environment variables:
+
+- `EVENER_BIN=/path/to/evener` — override the `evener` binary path if it is not on `PATH`.
+- `TACK_E2E_REQUIRE_ALL=1` — fail instead of skipping unconfigured targets if any of the 6 harness binaries is missing.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
