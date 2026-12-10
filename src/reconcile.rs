@@ -163,6 +163,21 @@ impl PromptIo for NonInteractivePromptIo {
     }
 }
 
+/// Live progress reporter invoked across target scanning, plugin detection, convergence, and status inspection.
+pub trait ProgressReporter {
+    fn update(&mut self, message: &str);
+    fn pause(&mut self) {}
+    fn finish(&mut self) {}
+}
+
+/// Silent [`ProgressReporter`] implementation used by non-progress reconciliation entrypoints.
+#[derive(Debug, Clone, Default)]
+pub struct NoopProgress;
+
+impl ProgressReporter for NoopProgress {
+    fn update(&mut self, _message: &str) {}
+}
+
 /// Execution options controlling dry-run planning, non-interactive safety, and filtering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncOptions {
@@ -269,6 +284,10 @@ pub struct SyncReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_toml: Option<String>,
     pub config_saved: bool,
+    #[serde(default)]
+    pub plugin_count: usize,
+    #[serde(default)]
+    pub target_count: usize,
     pub actions: Vec<SyncAction>,
     pub target_errors: BTreeMap<String, String>,
     pub plugin_errors: BTreeMap<String, String>,
@@ -423,6 +442,25 @@ pub fn collect_status(
     filter_plugins: &[String],
     filter_targets: &[String],
 ) -> Result<StatusMatrix> {
+    collect_status_with_progress(
+        ctx,
+        config,
+        state,
+        filter_plugins,
+        filter_targets,
+        &mut NoopProgress,
+    )
+}
+
+/// Read-only inspection producing the verified plugins × targets [`StatusMatrix`] while emitting progress updates.
+pub fn collect_status_with_progress(
+    ctx: &ReconcileContext<'_>,
+    config: &TackConfig,
+    state: &TackState,
+    filter_plugins: &[String],
+    filter_targets: &[String],
+    progress: &mut dyn ProgressReporter,
+) -> Result<StatusMatrix> {
     validate_target_filters(config, filter_targets)?;
 
     let target_ids: Vec<String> = config
@@ -458,7 +496,12 @@ pub fn collect_status(
             .is_some_and(|t| t.kind == TargetKind::Agy)
     });
 
-    for tack_id in plugin_ids {
+    let total_plugins = plugin_ids.len();
+    for (idx, tack_id) in plugin_ids.into_iter().enumerate() {
+        progress.update(&format!(
+            "Checking status ({}/{total_plugins}: {tack_id})...",
+            idx + 1
+        ));
         let spec = &config.plugins[&tack_id];
         let detected_opt = match spec {
             PluginSpec::Source {
@@ -584,6 +627,7 @@ pub fn collect_status(
         });
     }
 
+    progress.finish();
     Ok(matrix)
 }
 
@@ -597,7 +641,25 @@ pub fn bootstrap_init(
     options: &SyncOptions,
     prompt: &mut dyn PromptIo,
 ) -> Result<SyncReport> {
-    bootstrap_init_with_template(ctx, options, prompt, DEFAULT_BOOTSTRAP_TOML)
+    bootstrap_init_with_progress(ctx, options, prompt, &mut NoopProgress)
+}
+
+/// Phase 1 entry point (`tack init [--dry-run]`) with live progress reporting.
+///
+/// Mutating callers (`!options.dry_run`) are expected to hold [`crate::fs_atomic::TackLock`].
+pub fn bootstrap_init_with_progress(
+    ctx: &ReconcileContext<'_>,
+    options: &SyncOptions,
+    prompt: &mut dyn PromptIo,
+    progress: &mut dyn ProgressReporter,
+) -> Result<SyncReport> {
+    bootstrap_init_with_template_and_progress(
+        ctx,
+        options,
+        prompt,
+        DEFAULT_BOOTSTRAP_TOML,
+        progress,
+    )
 }
 
 /// Phase 1 entry point using an explicit bootstrap template TOML string.
@@ -606,6 +668,23 @@ pub fn bootstrap_init_with_template(
     options: &SyncOptions,
     prompt: &mut dyn PromptIo,
     template_toml: &str,
+) -> Result<SyncReport> {
+    bootstrap_init_with_template_and_progress(
+        ctx,
+        options,
+        prompt,
+        template_toml,
+        &mut NoopProgress,
+    )
+}
+
+/// Phase 1 entry point using an explicit bootstrap template TOML string and live progress reporting.
+pub fn bootstrap_init_with_template_and_progress(
+    ctx: &ReconcileContext<'_>,
+    options: &SyncOptions,
+    prompt: &mut dyn PromptIo,
+    template_toml: &str,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<SyncReport> {
     if std::fs::symlink_metadata(&ctx.paths.config_path).is_ok() {
         return Err(TackError::Config {
@@ -619,7 +698,9 @@ pub fn bootstrap_init_with_template(
         dry_run: options.dry_run,
         ..Default::default()
     };
-    let _boot = run_bootstrap_phase(ctx, options, prompt, template_toml, &mut report)?;
+    let boot = run_bootstrap_phase(ctx, options, prompt, template_toml, &mut report, progress)?;
+    populate_report_counts(&mut report, boot.config.parsed(), options);
+    progress.finish();
     Ok(report)
 }
 
@@ -632,6 +713,20 @@ pub fn reconcile_sync(
     ctx: &ReconcileContext<'_>,
     options: &SyncOptions,
     prompt: &mut dyn PromptIo,
+) -> Result<SyncReport> {
+    reconcile_sync_with_progress(ctx, options, prompt, &mut NoopProgress)
+}
+
+/// Run all five §9.2 reconciliation phases while emitting live progress updates.
+///
+/// Under `options.dry_run`, performs zero filesystem writes, zero `BackupSession` dir creation,
+/// zero git clones/fetches/prunes, and zero mutating `CommandRunner` invocations.
+/// Mutating callers (`!options.dry_run`) are expected to hold [`crate::fs_atomic::TackLock`].
+pub fn reconcile_sync_with_progress(
+    ctx: &ReconcileContext<'_>,
+    options: &SyncOptions,
+    prompt: &mut dyn PromptIo,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<SyncReport> {
     let mut report = SyncReport {
         dry_run: options.dry_run,
@@ -659,8 +754,17 @@ pub fn reconcile_sync(
         mut extra_protected_roots,
         mut state_dirty,
     ) = if !config_exists {
-        let boot = run_bootstrap_phase(ctx, options, prompt, DEFAULT_BOOTSTRAP_TOML, &mut report)?;
+        let boot = run_bootstrap_phase(
+            ctx,
+            options,
+            prompt,
+            DEFAULT_BOOTSTRAP_TOML,
+            &mut report,
+            progress,
+        )?;
         if !options.dry_run && !boot.confirmed {
+            populate_report_counts(&mut report, boot.config.parsed(), options);
+            progress.finish();
             return Ok(report);
         }
         (
@@ -734,6 +838,7 @@ pub fn reconcile_sync(
         &working_state,
         options,
         &mut report,
+        progress,
     )?;
     let mut failed_targets = scan_out.failed_targets;
     let uninitialized_targets = scan_out.uninitialized_targets;
@@ -772,6 +877,7 @@ pub fn reconcile_sync(
                 orphan_targets.join(", ")
             ));
         } else {
+            progress.pause();
             match prompt.resolve_manual_toml_orphan(&orphan_key, &orphan_targets)? {
                 OrphanResolution::UnwireManaged => {
                     for tid in orphan_targets {
@@ -838,6 +944,7 @@ pub fn reconcile_sync(
             &mut plugin_root_unreadable,
             &mut extra_protected_roots,
             &mut report,
+            progress,
         )?;
     }
 
@@ -867,6 +974,7 @@ pub fn reconcile_sync(
             &mut pending_clone_urls,
             &mut extra_protected_roots,
             &mut report,
+            progress,
         )?;
         config_dirty = adoption.config_dirty;
         state_dirty |= adoption.state_dirty;
@@ -919,6 +1027,7 @@ pub fn reconcile_sync(
         &mut remove_everywhere_ids,
         &mut phase4_config_dirty,
         &mut report,
+        progress,
     )?;
 
     if !options.dry_run && phase4_config_dirty {
@@ -946,6 +1055,7 @@ pub fn reconcile_sync(
         &mut working_state,
         &mut backups,
         &mut report,
+        progress,
     )?;
 
     // Clean up any verified-resolved stale PendingOps on healthy targets.
@@ -1010,7 +1120,22 @@ pub fn reconcile_sync(
         }
     }
 
+    populate_report_counts(&mut report, working_config.parsed(), options);
+    progress.finish();
     Ok(report)
+}
+
+fn populate_report_counts(report: &mut SyncReport, config: &TackConfig, options: &SyncOptions) {
+    report.plugin_count = config
+        .plugins
+        .keys()
+        .filter(|pid| options.filter_plugins.is_empty() || options.filter_plugins.contains(*pid))
+        .count();
+    report.target_count = config
+        .targets
+        .keys()
+        .filter(|tid| options.filter_targets.is_empty() || options.filter_targets.contains(*tid))
+        .count();
 }
 
 struct ScanOutcome {
@@ -1041,6 +1166,7 @@ fn run_bootstrap_phase(
     prompt: &mut dyn PromptIo,
     template_toml: &str,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<BootstrapOutcome> {
     let mut working_config: ConfigDoc = template_toml.parse()?;
     validate_target_filters(working_config.parsed(), &options.filter_targets)?;
@@ -1059,6 +1185,7 @@ fn run_bootstrap_phase(
         &working_state,
         options,
         report,
+        progress,
     )?;
     let phase3_guard = build_source_protection(
         working_config.parsed(),
@@ -1091,6 +1218,7 @@ fn run_bootstrap_phase(
         &mut pending_clone_urls,
         &mut extra_protected_roots,
         report,
+        progress,
     )?;
 
     // Record any pre-existing secondary target installs NOT in allow_plugins as RetainedUnmanaged.
@@ -1164,6 +1292,7 @@ fn run_bootstrap_phase(
     let confirmed = if options.non_interactive {
         true
     } else {
+        progress.pause();
         prompt.confirm_bootstrap(&proposed_toml)?
     };
     if !confirmed {
@@ -1188,7 +1317,13 @@ fn run_bootstrap_phase(
         ctx.paths.worktrees_dir.clone(),
         options.non_interactive,
     );
-    for (tack_id, url) in std::mem::take(&mut pending_clone_urls) {
+    let pending_clones = std::mem::take(&mut pending_clone_urls);
+    let total_clones = pending_clones.len();
+    for (idx, (tack_id, url)) in pending_clones.into_iter().enumerate() {
+        progress.update(&format!(
+            "Checking source plugins ({}/{total_clones}: {tack_id})...",
+            idx + 1
+        ));
         let (rev, subpath) = match working_config.parsed().plugins.get(&tack_id) {
             Some(PluginSpec::Source { rev, subpath, .. }) => (rev.clone(), subpath.clone()),
             _ => (None, None),
@@ -1264,12 +1399,18 @@ fn scan_all_targets(
     state: &TackState,
     options: &SyncOptions,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<ScanOutcome> {
     let mut failed_targets = HashSet::new();
     let mut uninitialized_targets = HashSet::new();
     let mut scanned_by_target = BTreeMap::new();
 
-    for (target_id, target_cfg) in &config.targets {
+    let total_targets = config.targets.len();
+    for (idx, (target_id, target_cfg)) in config.targets.iter().enumerate() {
+        progress.update(&format!(
+            "Scanning targets ({}/{total_targets}: {target_id})...",
+            idx + 1
+        ));
         let adapter = ctx.adapters.get(target_cfg.kind)?;
         let home = target_cfg.expanded_home(ctx.user_home);
         if !adapter.is_initialized(&home) {
@@ -1335,6 +1476,7 @@ fn detect_configured_source_plugins(
     plugin_root_unreadable: &mut HashSet<String>,
     extra_protected_roots: &mut Vec<PathBuf>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
     let git_store = GitStore::new(
         ctx.paths.repos_dir.clone(),
@@ -1342,10 +1484,20 @@ fn detect_configured_source_plugins(
         options.non_interactive,
     );
 
-    for (tack_id, spec) in &config.plugins {
-        if !options.filter_plugins.is_empty() && !options.filter_plugins.contains(tack_id) {
-            continue;
-        }
+    let source_plugins: Vec<(&String, &PluginSpec)> = config
+        .plugins
+        .iter()
+        .filter(|(tack_id, spec)| {
+            (options.filter_plugins.is_empty() || options.filter_plugins.contains(*tack_id))
+                && matches!(spec, PluginSpec::Source { .. })
+        })
+        .collect();
+    let total_sources = source_plugins.len();
+    for (idx, (tack_id, spec)) in source_plugins.into_iter().enumerate() {
+        progress.update(&format!(
+            "Checking source plugins ({}/{total_sources}: {tack_id})...",
+            idx + 1
+        ));
         let PluginSpec::Source {
             path,
             git,
@@ -1470,6 +1622,7 @@ fn run_phase3_outbound_adoption(
     pending_clone_urls: &mut BTreeMap<String, String>,
     extra_protected_roots: &mut Vec<PathBuf>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<AdoptionOutcome> {
     let mut config_dirty = false;
     let mut state_dirty = false;
@@ -1689,6 +1842,7 @@ fn run_phase3_outbound_adoption(
                                 &candidates,
                                 None,
                                 report,
+                                progress,
                             )? {
                                 AmbiguousPlanDecision::UseLocal(bound) => {
                                     adopt_local_checkout_entry(
@@ -1798,6 +1952,7 @@ fn run_phase3_outbound_adoption(
                         } else if options.dry_run {
                             suggested
                         } else {
+                            progress.pause();
                             prompt.confirm_catalog_equivalents(&scanned.native_id, &suggested)?
                         };
                         catalog
@@ -1847,6 +2002,7 @@ fn run_phase3_outbound_adoption(
                                 &candidates,
                                 Some(url),
                                 report,
+                                progress,
                             )? {
                                 AmbiguousPlanDecision::UseLocal(bound) => {
                                     adopt_local_checkout_entry(
@@ -1951,6 +2107,7 @@ fn run_phase4_transitions_and_conflicts(
     remove_everywhere_ids: &mut HashSet<String>,
     config_dirty: &mut bool,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
     let plugin_ids: Vec<String> = working_config.parsed().plugins.keys().cloned().collect();
     let target_ids: Vec<String> = working_config.parsed().targets.keys().cloned().collect();
@@ -2065,6 +2222,7 @@ fn run_phase4_transitions_and_conflicts(
                 state: working_state,
                 non_interactive: options.non_interactive,
             };
+            progress.update(&format!("Unwiring {tack_id} from {target_id}..."));
             match adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, &rec) {
                 Ok(()) => {
                     working_state.checkpoint_record(
@@ -2207,6 +2365,7 @@ fn run_phase4_transitions_and_conflicts(
                 continue;
             }
 
+            progress.pause();
             let resolution =
                 prompt.resolve_single_target_conflict(tack_id, target_id, was_disabled)?;
             match resolution {
@@ -2308,6 +2467,7 @@ fn run_phase5_convergence(
     working_state: &mut TackState,
     backups: &mut Option<BackupSession>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
     // 5A: Execute queued unwires from Phase 2 orphan resolution and Phase 4 RemoveEverywhere.
     for (target_id, plugin_key) in unwire_queue {
@@ -2372,6 +2532,7 @@ fn run_phase5_convergence(
             backups,
             failed_ops,
             report,
+            progress,
         )?;
     }
 
@@ -2443,20 +2604,26 @@ fn run_phase5_convergence(
             backups,
             failed_ops,
             report,
+            progress,
         )?;
     }
 
     // 5C: Converge accepted `(tack_id, target_id)` pairs.
-    for (tack_id, spec) in &config.plugins {
-        if remove_everywhere_ids.contains(tack_id) {
-            continue;
-        }
-        if !options.filter_plugins.is_empty() && !options.filter_plugins.contains(tack_id) {
-            continue;
-        }
-        if plugin_root_unreadable.contains(tack_id) {
-            continue;
-        }
+    let converge_plugins: Vec<(&String, &PluginSpec)> = config
+        .plugins
+        .iter()
+        .filter(|(tack_id, _)| {
+            !remove_everywhere_ids.contains(*tack_id)
+                && (options.filter_plugins.is_empty() || options.filter_plugins.contains(*tack_id))
+                && !plugin_root_unreadable.contains(*tack_id)
+        })
+        .collect();
+    let total_plugins = converge_plugins.len();
+    for (idx, (tack_id, spec)) in converge_plugins.into_iter().enumerate() {
+        progress.update(&format!(
+            "Converging targets ({}/{total_plugins}: {tack_id})...",
+            idx + 1
+        ));
 
         if let Some(url) = pending_clone_urls.get(tack_id) {
             for (target_id, target_cfg) in &config.targets {
@@ -2546,6 +2713,7 @@ fn run_phase5_convergence(
                             backups,
                             failed_ops,
                             report,
+                            progress,
                         )?;
                     }
                 }
@@ -2624,6 +2792,7 @@ fn run_phase5_convergence(
                                     backups,
                                     failed_ops,
                                     report,
+                                    progress,
                                 )?;
                             } else {
                                 let converged = build_converged_active_record(
@@ -2669,6 +2838,7 @@ fn run_phase5_convergence(
                             backups,
                             failed_ops,
                             report,
+                            progress,
                         )?;
                     } else {
                         execute_wire_step(
@@ -2686,6 +2856,7 @@ fn run_phase5_convergence(
                             backups,
                             failed_ops,
                             report,
+                            progress,
                         )?;
                     }
                 }
@@ -2723,6 +2894,7 @@ fn run_phase5_convergence(
                                 backups,
                                 failed_ops,
                                 report,
+                                progress,
                             )?;
                         }
                     } else if options.dry_run {
@@ -2755,6 +2927,7 @@ fn run_phase5_convergence(
                                     backups,
                                     failed_ops,
                                     report,
+                                    progress,
                                 )?;
                             }
                             PluginSpec::Catalog { .. } => {
@@ -2774,6 +2947,7 @@ fn run_phase5_convergence(
                                         backups,
                                         failed_ops,
                                         report,
+                                        progress,
                                     )?;
                                 } else {
                                     execute_wire_step(
@@ -2791,6 +2965,7 @@ fn run_phase5_convergence(
                                         backups,
                                         failed_ops,
                                         report,
+                                        progress,
                                     )?;
                                 }
                             }
@@ -2835,6 +3010,7 @@ fn run_phase5_convergence(
                             backups,
                             failed_ops,
                             report,
+                            progress,
                         )?;
                     }
                 }
@@ -2861,7 +3037,9 @@ fn execute_wire_step(
     backups: &mut Option<BackupSession>,
     failed_ops: &mut HashSet<(String, String)>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
+    progress.update(&format!("Wiring {tack_id} onto {target_id}..."));
     let adapter = ctx.adapters.get(target_cfg.kind)?;
     let home = target_cfg.expanded_home(ctx.user_home);
 
@@ -2968,7 +3146,12 @@ fn execute_set_enabled_step(
     backups: &mut Option<BackupSession>,
     failed_ops: &mut HashSet<(String, String)>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
+    progress.update(&format!(
+        "{} {tack_id} on {target_id}...",
+        if enabled { "Enabling" } else { "Disabling" }
+    ));
     let adapter = ctx.adapters.get(target_cfg.kind)?;
     let home = target_cfg.expanded_home(ctx.user_home);
     let op = PendingOp {
@@ -3061,7 +3244,9 @@ fn execute_unwire_step(
     backups: &mut Option<BackupSession>,
     failed_ops: &mut HashSet<(String, String)>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<()> {
+    progress.update(&format!("Unwiring {tack_id} from {target_id}..."));
     let adapter = ctx.adapters.get(target_cfg.kind)?;
     let home = target_cfg.expanded_home(ctx.user_home);
     let op = PendingOp {
@@ -3882,6 +4067,7 @@ fn choose_ambiguous_or_plan(
     candidates: &[PathBuf],
     remote_url: Option<&str>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<AmbiguousPlanDecision> {
     if options.non_interactive {
         return Err(ambiguous_checkout_error(plugin_name, candidates));
@@ -3894,6 +4080,7 @@ fn choose_ambiguous_or_plan(
         ));
         return Ok(AmbiguousPlanDecision::DryRunDeferred);
     }
+    progress.pause();
     match prompt.choose_ambiguous_checkout(plugin_name, candidates, remote_url)? {
         Some(path) => Ok(AmbiguousPlanDecision::UseLocal(path)),
         None => Ok(AmbiguousPlanDecision::UseRemote),

@@ -16,8 +16,10 @@ use tack::config::{ConfigDoc, PluginSpec, TargetKind};
 use tack::fs_atomic::CommandOutput;
 use tack::reconcile::{
     ActionKind, AdapterRegistry, CellStatus, ConflictResolution, NonInteractivePromptIo,
-    OrphanResolution, PromptIo, ReconcileContext, SyncOptions, bootstrap_init,
-    bootstrap_init_with_template, collect_status, reconcile_sync,
+    OrphanResolution, ProgressReporter, PromptIo, ReconcileContext, SyncOptions, SyncReport,
+    bootstrap_init, bootstrap_init_with_progress, bootstrap_init_with_template,
+    bootstrap_init_with_template_and_progress, collect_status, collect_status_with_progress,
+    reconcile_sync, reconcile_sync_with_progress,
 };
 use tack::state::{Disposition, PendingOp, PluginRecord, SyncMode, TackState};
 
@@ -4724,4 +4726,399 @@ fn test_evener_end_to_end_cli_init_sync_add_rm_and_doctor() {
         !stale_wt.exists(),
         "tack doctor --prune must remove unreferenced stale worktree"
     );
+}
+
+#[derive(Clone, Default)]
+struct RecordingProgress {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingProgress {
+    fn with_log(events: Arc<Mutex<Vec<String>>>) -> Self {
+        Self { events }
+    }
+}
+
+impl ProgressReporter for RecordingProgress {
+    fn update(&mut self, message: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("update:{message}"));
+    }
+
+    fn pause(&mut self) {
+        self.events.lock().unwrap().push("pause".to_string());
+    }
+
+    fn finish(&mut self) {
+        self.events.lock().unwrap().push("finish".to_string());
+    }
+}
+
+fn assert_pause_precedes(events: &[String], prompt_prefix: &str) {
+    let positions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| ev.starts_with(prompt_prefix).then_some(idx))
+        .collect();
+    assert!(
+        !positions.is_empty(),
+        "expected prompt event `{prompt_prefix}` in {events:?}"
+    );
+    for idx in positions {
+        assert!(
+            idx > 0 && events[idx - 1] == "pause",
+            "expected `pause` immediately before `{}` at index {idx}, events: {events:?}",
+            events[idx]
+        );
+    }
+}
+
+#[test]
+fn test_reconcile_and_status_emit_progress_counts_and_pause_before_prompts() {
+    // 1. Bootstrap init emits progress, pauses immediately before confirm_bootstrap, and finishes.
+    let boot_env = TestEnv::new();
+    init_all_default_targets(&boot_env);
+    let boot_plugin =
+        create_portable_git_plugin(&boot_env, "projects/devkit", "devkit", None, true);
+    install_claude_user_plugin(
+        &boot_env.claude_home(),
+        "devkit@devkit-local",
+        "devkit-local",
+        serde_json::json!({"source": "directory", "path": boot_plugin}),
+        Some(&boot_plugin),
+        true,
+    );
+    let boot_runner = make_multi_harness_runner(&boot_env);
+    let boot_adapters = default_registries();
+    let boot_ctx = ReconcileContext {
+        user_home: &boot_env.home,
+        paths: &boot_env.paths,
+        runner: &boot_runner,
+        adapters: &boot_adapters,
+    };
+
+    let boot_log = Arc::new(Mutex::new(Vec::new()));
+    let mut boot_progress = RecordingProgress::with_log(Arc::clone(&boot_log));
+    let mut boot_prompt = ScriptedPromptIo {
+        bootstrap_confirm: Some(true),
+        calls: Arc::clone(&boot_log),
+        ..Default::default()
+    };
+    let boot_report = bootstrap_init_with_progress(
+        &boot_ctx,
+        &SyncOptions::default(),
+        &mut boot_prompt,
+        &mut boot_progress,
+    )
+    .expect("bootstrap_init_with_progress succeeds");
+    assert!(!boot_report.has_errors(), "{boot_report:?}");
+    assert!(boot_report.plugin_count >= 1);
+    assert!(boot_report.target_count >= 1);
+    let boot_events = boot_log.lock().unwrap().clone();
+    assert!(
+        boot_events
+            .iter()
+            .any(|e| e.starts_with("update:Scanning targets")),
+        "expected Scanning targets update: {boot_events:?}"
+    );
+    assert_pause_precedes(&boot_events, "bootstrap");
+    assert_eq!(boot_events.last().map(String::as_str), Some("finish"));
+
+    // 2. Interactive reconcile_sync_with_progress emits Scanning, Checking source plugins,
+    //    Converging targets, finish, and accurate plugin/target counts.
+    let env = TestEnv::new();
+    init_all_default_targets(&env);
+    create_portable_git_plugin(&env, "projects/devkit", "devkit", None, true);
+    write_base_config(
+        &env,
+        r#"
+[plugins.devkit]
+kind = "source"
+path = "~/projects/devkit"
+enabled = true
+"#,
+    );
+
+    let runner = make_multi_harness_runner(&env);
+    let adapters = default_registries();
+    let ctx = ReconcileContext {
+        user_home: &env.home,
+        paths: &env.paths,
+        runner: &runner,
+        adapters: &adapters,
+    };
+
+    let sync_log = Arc::new(Mutex::new(Vec::new()));
+    let mut sync_progress = RecordingProgress::with_log(Arc::clone(&sync_log));
+    let mut sync_prompt = ScriptedPromptIo {
+        calls: Arc::clone(&sync_log),
+        ..Default::default()
+    };
+    let report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut sync_prompt,
+        &mut sync_progress,
+    )
+    .expect("reconcile_sync_with_progress succeeds");
+    assert!(!report.has_errors(), "{report:?}");
+    assert_eq!(report.plugin_count, 1);
+    assert_eq!(report.target_count, 6);
+
+    let sync_events = sync_log.lock().unwrap().clone();
+    let scan_idx = sync_events
+        .iter()
+        .position(|e| e.starts_with("update:Scanning targets"))
+        .expect("expected Scanning targets update");
+    let source_idx = sync_events
+        .iter()
+        .position(|e| e.starts_with("update:Checking source plugins"))
+        .expect("expected Checking source plugins update");
+    let converge_idx = sync_events
+        .iter()
+        .position(|e| e.starts_with("update:Converging targets"))
+        .expect("expected Converging targets update");
+    assert!(scan_idx < source_idx && source_idx < converge_idx);
+    assert_eq!(sync_events.last().map(String::as_str), Some("finish"));
+
+    // 3. Interactive single-target conflict prompt is strictly preceded by `pause`.
+    std::fs::remove_file(env.codex_home().join("skills/devkit")).unwrap();
+    let conflict_log = Arc::new(Mutex::new(Vec::new()));
+    let mut conflict_progress = RecordingProgress::with_log(Arc::clone(&conflict_log));
+    let mut conflict_prompt = ScriptedPromptIo {
+        conflict_resolution: Some(ConflictResolution::RestoreToTarget),
+        calls: Arc::clone(&conflict_log),
+        ..Default::default()
+    };
+    let conflict_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut conflict_prompt,
+        &mut conflict_progress,
+    )
+    .expect("conflict reconcile succeeds");
+    assert!(!conflict_report.has_errors(), "{conflict_report:?}");
+    let conflict_events = conflict_log.lock().unwrap().clone();
+    assert_pause_precedes(&conflict_events, "conflict:devkit:codex:false");
+    assert_eq!(conflict_events.last().map(String::as_str), Some("finish"));
+
+    // 4. collect_status_with_progress emits Checking status and finish.
+    let cfg = ConfigDoc::load(&env.paths.config_path).unwrap();
+    let state = TackState::load_or_new(&env.paths.state_path, &env.paths.config_path).unwrap();
+    let status_log = Arc::new(Mutex::new(Vec::new()));
+    let mut status_progress = RecordingProgress::with_log(Arc::clone(&status_log));
+    let matrix =
+        collect_status_with_progress(&ctx, cfg.parsed(), &state, &[], &[], &mut status_progress)
+            .expect("collect_status_with_progress succeeds");
+    assert_eq!(matrix.rows.len(), 1);
+    let status_events = status_log.lock().unwrap().clone();
+    assert!(
+        status_events
+            .iter()
+            .any(|e| e.starts_with("update:Checking status")),
+        "expected Checking status update: {status_events:?}"
+    );
+    assert_eq!(status_events.last().map(String::as_str), Some("finish"));
+}
+
+#[test]
+fn test_reconcile_and_status_emit_progress_all_prompts_filters_and_serde() {
+    // 1. SyncReport deserializes legacy JSON missing plugin_count/target_count as 0.
+    let legacy: SyncReport = serde_json::from_str(
+        r#"{
+            "dry_run": false,
+            "config_saved": false,
+            "actions": [],
+            "target_errors": {},
+            "plugin_errors": {},
+            "warnings": []
+        }"#,
+    )
+    .expect("deserialize legacy SyncReport");
+    assert_eq!(legacy.plugin_count, 0);
+    assert_eq!(legacy.target_count, 0);
+
+    // 2. bootstrap_init_with_template_and_progress and declined reconcile_sync_with_progress
+    //    both pause before confirm_bootstrap, populate counts, and finish cleanly.
+    let env = TestEnv::new();
+    init_all_default_targets(&env);
+    create_portable_git_plugin(&env, "projects/devkit", "devkit", None, true);
+    let runner = make_multi_harness_runner(&env);
+    let adapters = default_registries();
+    let ctx = ReconcileContext {
+        user_home: &env.home,
+        paths: &env.paths,
+        runner: &runner,
+        adapters: &adapters,
+    };
+
+    let template = r#"version = 1
+local_search_roots = ["~/projects"]
+
+[targets.claude]
+kind = "claude"
+home = "~/.claude"
+role = "primary"
+
+[targets.codex]
+kind = "codex"
+home = "~/.codex"
+role = "primary"
+
+[plugins.devkit]
+kind = "source"
+path = "~/projects/devkit"
+enabled = true
+"#;
+    let tpl_log = Arc::new(Mutex::new(Vec::new()));
+    let mut tpl_progress = RecordingProgress::with_log(Arc::clone(&tpl_log));
+    let mut decline_prompt = ScriptedPromptIo {
+        bootstrap_confirm: Some(false),
+        calls: Arc::clone(&tpl_log),
+        ..Default::default()
+    };
+    let declined_tpl = bootstrap_init_with_template_and_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut decline_prompt,
+        template,
+        &mut tpl_progress,
+    )
+    .expect("declined template bootstrap returns Ok");
+    assert_eq!(declined_tpl.plugin_count, 1);
+    assert_eq!(declined_tpl.target_count, 2);
+    let tpl_events = tpl_log.lock().unwrap().clone();
+    assert_pause_precedes(&tpl_events, "bootstrap");
+    assert_eq!(tpl_events.last().map(String::as_str), Some("finish"));
+
+    let declined_sync_log = Arc::new(Mutex::new(Vec::new()));
+    let mut declined_sync_progress = RecordingProgress::with_log(Arc::clone(&declined_sync_log));
+    let mut declined_sync_prompt = ScriptedPromptIo {
+        bootstrap_confirm: Some(false),
+        calls: Arc::clone(&declined_sync_log),
+        ..Default::default()
+    };
+    let declined_sync = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut declined_sync_prompt,
+        &mut declined_sync_progress,
+    )
+    .expect("declined reconcile_sync bootstrap returns Ok");
+    assert_eq!(declined_sync.target_count, 6);
+    let declined_sync_events = declined_sync_log.lock().unwrap().clone();
+    assert_pause_precedes(&declined_sync_events, "bootstrap");
+    assert_eq!(
+        declined_sync_events.last().map(String::as_str),
+        Some("finish")
+    );
+
+    // 3. Remaining interactive prompts: ambiguous checkout, catalog equivalents, manual TOML orphan.
+    let ambig_a = create_portable_git_plugin(
+        &env,
+        "projects/ambig-a",
+        "ambig",
+        Some("https://github.com/org-a/ambig.git"),
+        true,
+    );
+    let _ambig_b = create_portable_git_plugin(
+        &env,
+        "projects/ambig-b",
+        "ambig",
+        Some("https://github.com/org-b/ambig.git"),
+        true,
+    );
+    write_base_config(
+        &env,
+        r#"
+[plugins.devkit]
+kind = "source"
+path = "~/projects/devkit"
+enabled = true
+"#,
+    );
+    install_claude_user_plugin(
+        &env.claude_home(),
+        "ambig@mp",
+        "mp",
+        serde_json::json!({"source": "url", "url": "https://github.com/org-other/ambig.git"}),
+        None,
+        true,
+    );
+    install_claude_user_plugin(
+        &env.claude_home(),
+        "slack@claude-plugins-official",
+        "claude-plugins-official",
+        serde_json::json!({"source": "github", "repo": "anthropics/claude-plugins-official"}),
+        None,
+        true,
+    );
+
+    let adopt_log = Arc::new(Mutex::new(Vec::new()));
+    let mut adopt_progress = RecordingProgress::with_log(Arc::clone(&adopt_log));
+    let mut adopt_prompt = ScriptedPromptIo {
+        ambiguous_choice: Some(Some(ambig_a)),
+        calls: Arc::clone(&adopt_log),
+        ..Default::default()
+    };
+    let adopt_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut adopt_prompt,
+        &mut adopt_progress,
+    )
+    .expect("interactive adoption succeeds");
+    assert!(!adopt_report.has_errors(), "{adopt_report:?}");
+    assert_eq!(adopt_report.plugin_count, 3);
+    assert_eq!(adopt_report.target_count, 6);
+    let adopt_events = adopt_log.lock().unwrap().clone();
+    assert_pause_precedes(&adopt_events, "ambiguous:ambig:");
+    assert_pause_precedes(&adopt_events, "catalog:slack:");
+    assert_eq!(adopt_events.last().map(String::as_str), Some("finish"));
+
+    // Filter counts reflect --plugin and --target filters.
+    let filtered_log = Arc::new(Mutex::new(Vec::new()));
+    let mut filtered_progress = RecordingProgress::with_log(Arc::clone(&filtered_log));
+    let filtered_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions {
+            non_interactive: true,
+            filter_plugins: vec!["devkit".to_string()],
+            filter_targets: vec!["claude".to_string(), "codex".to_string()],
+            ..Default::default()
+        },
+        &mut NonInteractivePromptIo,
+        &mut filtered_progress,
+    )
+    .expect("filtered sync succeeds");
+    assert_eq!(filtered_report.plugin_count, 1);
+    assert_eq!(filtered_report.target_count, 2);
+
+    // Manual TOML orphan prompt is preceded by `pause`.
+    let mut doc = ConfigDoc::load(&env.paths.config_path).unwrap();
+    assert!(doc.remove_plugin("devkit").unwrap());
+    let mut backups = env.backup_session();
+    doc.save(&mut backups, &env.paths.config_path).unwrap();
+
+    let orphan_log = Arc::new(Mutex::new(Vec::new()));
+    let mut orphan_progress = RecordingProgress::with_log(Arc::clone(&orphan_log));
+    let mut orphan_prompt = ScriptedPromptIo {
+        orphan_resolution: Some(OrphanResolution::UnwireManaged),
+        calls: Arc::clone(&orphan_log),
+        ..Default::default()
+    };
+    let orphan_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut orphan_prompt,
+        &mut orphan_progress,
+    )
+    .expect("orphan resolution succeeds");
+    assert!(!orphan_report.has_errors(), "{orphan_report:?}");
+    assert_eq!(orphan_report.plugin_count, 2);
+    let orphan_events = orphan_log.lock().unwrap().clone();
+    assert_pause_precedes(&orphan_events, "orphan:devkit:");
+    assert_eq!(orphan_events.last().map(String::as_str), Some("finish"));
 }
