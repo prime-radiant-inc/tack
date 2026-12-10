@@ -2030,6 +2030,7 @@ fn run_phase3_outbound_adoption(
                                     detected_plugins,
                                     pending_clone_urls,
                                     report,
+                                    progress,
                                 )?,
                                 AmbiguousPlanDecision::DryRunDeferred => None,
                             }
@@ -2047,6 +2048,7 @@ fn run_phase3_outbound_adoption(
                             detected_plugins,
                             pending_clone_urls,
                             report,
+                            progress,
                         )?,
                     }
                 }
@@ -2223,7 +2225,9 @@ fn run_phase4_transitions_and_conflicts(
                 non_interactive: options.non_interactive,
             };
             progress.update(&format!("Unwiring {tack_id} from {target_id}..."));
-            match adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, &rec) {
+            let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, &rec);
+            report.warnings.extend(working_state.take_notices());
+            match res {
                 Ok(()) => {
                     working_state.checkpoint_record(
                         &ctx.paths.state_path,
@@ -3094,6 +3098,7 @@ fn execute_wire_step(
             )
         }
     };
+    report.warnings.extend(working_state.take_notices());
 
     match res {
         Ok(rec) => {
@@ -3178,14 +3183,17 @@ fn execute_set_enabled_step(
         ActionKind::DisablePlugin
     };
 
-    match adapter.set_enabled(
+    let res = adapter.set_enabled(
         &mut adapter_ctx,
         target_id,
         &home,
         tack_id,
         prev_rec,
         enabled,
-    ) {
+    );
+    report.warnings.extend(working_state.take_notices());
+
+    match res {
         Ok(rec) => {
             working_state.checkpoint_record(
                 &ctx.paths.state_path,
@@ -3267,7 +3275,10 @@ fn execute_unwire_step(
         non_interactive: options.non_interactive,
     };
 
-    match adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, rec) {
+    let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, rec);
+    report.warnings.extend(working_state.take_notices());
+
+    match res {
         Ok(()) => {
             working_state.checkpoint_record(
                 &ctx.paths.state_path,
@@ -3970,6 +3981,7 @@ fn adopt_git_url_entry(
     detected_plugins: &mut BTreeMap<String, DetectedPlugin>,
     pending_clone_urls: &mut BTreeMap<String, String>,
     report: &mut SyncReport,
+    progress: &mut dyn ProgressReporter,
 ) -> Result<Option<(String, PluginSpec, ActionKind, String)>> {
     let tack_id = allocate_tack_id(working_config, &scanned.native_id)?;
     let rev_owned = rev.map(str::to_string);
@@ -4019,6 +4031,7 @@ fn adopt_git_url_entry(
         };
     }
 
+    progress.update(&format!("Cloning {}...", scanned.native_id));
     match git_store.ensure_worktree(url, rev) {
         Ok(wt) => {
             extra_protected_roots.push(wt.clone());

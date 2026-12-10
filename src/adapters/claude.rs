@@ -644,7 +644,7 @@ impl TargetAdapter for ClaudeAdapter {
         let claude_env = vec![("CLAUDE_CONFIG_DIR".to_string(), abs_env_path(home)?)];
 
         if user_scope_entry(&installed_map, &selector).is_some() {
-            warn_if_nonempty_plugin_data(home, &selector);
+            warn_if_nonempty_plugin_data(ctx, home, &selector);
             run_claude_cli(
                 ctx,
                 &claude_env,
@@ -1153,7 +1153,7 @@ fn migrate_duplicate_user_selectors(
 
     let mut old_mps_to_release = BTreeSet::new();
     for old_sel in &old_selectors {
-        warn_if_nonempty_plugin_data(home, old_sel);
+        warn_if_nonempty_plugin_data(ctx, home, old_sel);
         run_claude_cli(
             ctx,
             claude_env,
@@ -1213,7 +1213,7 @@ fn migrate_duplicate_user_selectors(
     Ok(())
 }
 
-fn warn_if_nonempty_plugin_data(home: &Path, selector: &str) {
+fn warn_if_nonempty_plugin_data(ctx: &mut AdapterContext<'_>, home: &Path, selector: &str) {
     let data_root = plugins_data_dir_path(home);
     let mut candidates = vec![data_root.join(selector.replace('@', "-"))];
     let exact = data_root.join(selector);
@@ -1222,10 +1222,10 @@ fn warn_if_nonempty_plugin_data(home: &Path, selector: &str) {
     }
     for dir in candidates {
         if dir.is_dir() && !is_dir_effectively_empty(&dir) {
-            eprintln!(
-                "tack: notice: preserving non-empty Claude plugin data directory {} during `--keep-data` uninstall of `{selector}`",
+            ctx.state.push_notice(format!(
+                "preserving non-empty Claude plugin data directory {} during `--keep-data` uninstall of `{selector}`",
                 dir.display()
-            );
+            ));
             break;
         }
     }

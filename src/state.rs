@@ -91,7 +91,7 @@ pub struct PendingOp {
 }
 
 /// Config-scoped `state.json` baseline, write-ahead journal, and marketplace refcount store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TackState {
     pub version: u32,
@@ -104,6 +104,19 @@ pub struct TackState {
     pub marketplaces: BTreeMap<String, BTreeMap<String, MarketplaceRecord>>,
     #[serde(default)]
     pub records: BTreeMap<String, BTreeMap<String, PluginRecord>>,
+    #[serde(skip)]
+    runtime_notices: Vec<String>,
+}
+
+impl PartialEq for TackState {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.config_path == other.config_path
+            && self.targets == other.targets
+            && self.pending_ops == other.pending_ops
+            && self.marketplaces == other.marketplaces
+            && self.records == other.records
+    }
 }
 
 impl TackState {
@@ -116,7 +129,18 @@ impl TackState {
             pending_ops: Vec::new(),
             marketplaces: BTreeMap::new(),
             records: BTreeMap::new(),
+            runtime_notices: Vec::new(),
         }
+    }
+
+    /// Record an ephemeral runtime notice emitted during an adapter operation.
+    pub fn push_notice(&mut self, msg: impl Into<String>) {
+        self.runtime_notices.push(msg.into());
+    }
+
+    /// Drain and return all accumulated ephemeral runtime notices.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.runtime_notices)
     }
 
     /// Load an existing state file at `state_path` or return a fresh `TackState` if absent.
@@ -370,4 +394,33 @@ fn config_paths_match(loaded: &Path, expected: &Path) -> Result<bool> {
     let norm_loaded = canonicalize_or_normalize(loaded)?;
     let norm_expected = canonicalize_or_normalize(expected)?;
     Ok(norm_loaded == norm_expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_notices_are_ephemeral_and_excluded_from_equality_and_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("tack.toml");
+        let state_path = tmp.path().join("state.json");
+        std::fs::write(&cfg_path, "version = 1\n").unwrap();
+
+        let mut a = TackState::load_or_new(&state_path, &cfg_path).unwrap();
+        let b = a.clone();
+        a.push_notice("Kimi Code is running");
+        assert_eq!(a, b);
+
+        a.save(&state_path).unwrap();
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!raw.contains("runtime_notices"), "{raw}");
+        assert!(!raw.contains("Kimi Code is running"), "{raw}");
+
+        assert_eq!(a.take_notices(), vec!["Kimi Code is running"]);
+        assert!(a.take_notices().is_empty());
+
+        let reloaded = TackState::load_or_new(&state_path, &cfg_path).unwrap();
+        assert_eq!(reloaded, a);
+    }
 }

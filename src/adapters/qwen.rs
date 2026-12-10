@@ -305,6 +305,7 @@ impl TargetAdapter for QwenAdapter {
                     None
                 };
                 warn_if_workspace_overrides(
+                    ctx,
                     &store_state,
                     &store_path,
                     maybe_install.as_ref(),
@@ -339,6 +340,7 @@ impl TargetAdapter for QwenAdapter {
 
                 if !already_points_staged {
                     warn_if_workspace_overrides(
+                        ctx,
                         &store_state,
                         &store_path,
                         install_meta.as_ref(),
@@ -1766,6 +1768,7 @@ fn verify_qwen_local_install(ext_dir: &Path, staged_source_dir: &Path) -> Result
 }
 
 fn warn_if_workspace_overrides(
+    ctx: &mut AdapterContext<'_>,
     store_state: &QwenStoreState,
     store_path: &Path,
     install_meta: Option<&QwenInstallMetadata>,
@@ -1781,10 +1784,10 @@ fn warn_if_workspace_overrides(
         let src_desc = install_meta
             .and_then(|m| m.source.as_deref())
             .unwrap_or("<unknown>");
-        eprintln!(
-            "tack: warning: migrating legacy Qwen extension `{native_name}` (from `{src_desc}`) drops custom workspaceOverrides recorded in {}",
+        ctx.state.push_notice(format!(
+            "migrating legacy Qwen extension `{native_name}` (from `{src_desc}`) drops custom workspaceOverrides recorded in {}",
             store_path.display()
-        );
+        ));
     }
 }
 

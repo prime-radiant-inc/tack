@@ -329,12 +329,12 @@ impl TargetAdapter for KimiAdapter {
         let managed_exists = std::fs::symlink_metadata(&managed_subdir).is_ok();
         if managed_exists {
             if running {
-                print_kimi_reload_notice(home, true);
+                push_kimi_reload_notice(ctx, home, true);
             } else {
                 remove_path_with_guard(&managed_subdir, ctx.guard)?;
             }
         } else if running && changed {
-            print_kimi_reload_notice(home, false);
+            push_kimi_reload_notice(ctx, home, false);
         }
 
         Ok(PluginRecord {
@@ -428,7 +428,7 @@ impl TargetAdapter for KimiAdapter {
                 DEFAULT_INSTALLED_MODE,
             )?;
             if (self.is_kimi_running)(home) {
-                print_kimi_reload_notice(home, false);
+                push_kimi_reload_notice(ctx, home, false);
             }
         }
 
@@ -497,7 +497,7 @@ impl TargetAdapter for KimiAdapter {
                 DEFAULT_INSTALLED_MODE,
             )?;
             if (self.is_kimi_running)(home) {
-                print_kimi_reload_notice(home, false);
+                push_kimi_reload_notice(ctx, home, false);
             }
         }
 
@@ -553,12 +553,12 @@ impl TargetAdapter for KimiAdapter {
         let managed_exists = std::fs::symlink_metadata(&managed_subdir).is_ok();
         if managed_exists {
             if running {
-                print_kimi_reload_notice(home, true);
+                push_kimi_reload_notice(ctx, home, true);
             } else {
                 remove_path_with_guard(&managed_subdir, ctx.guard)?;
             }
         } else if running && removed_entry {
-            print_kimi_reload_notice(home, false);
+            push_kimi_reload_notice(ctx, home, false);
         }
 
         Ok(())
@@ -791,16 +791,20 @@ fn default_is_kimi_running(_home: &Path) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-fn print_kimi_reload_notice(home: &Path, deferred_managed_delete: bool) {
+fn push_kimi_reload_notice(
+    ctx: &mut AdapterContext<'_>,
+    home: &Path,
+    deferred_managed_delete: bool,
+) {
     if deferred_managed_delete {
-        eprintln!(
-            "tack: notice: Kimi Code is running for {}; deferred removing orphaned managed snapshot directory — run `/plugins reload` (or `/new`) in Kimi and `tack doctor --prune` after closing Kimi",
+        ctx.state.push_notice(format!(
+            "Kimi Code is running for {}; deferred removing orphaned managed snapshot directory — run `/plugins reload` (or `/new`) in Kimi and `tack doctor --prune` after closing Kimi",
             home.display()
-        );
+        ));
     } else {
-        eprintln!(
-            "tack: notice: Kimi Code is running for {}; run `/plugins reload` (or `/new`) in any open Kimi session",
+        ctx.state.push_notice(format!(
+            "Kimi Code is running for {}; run `/plugins reload` (or `/new`) in any open Kimi session",
             home.display()
-        );
+        ));
     }
 }

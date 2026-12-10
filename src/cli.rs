@@ -36,7 +36,7 @@ const BACKUP_RETENTION_LIMIT: usize = 20;
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const SPINNER_CLEAR_LINE: &[u8] = b"\r\x1b[2K";
-const MAX_PROGRESS_MESSAGE_CHARS: usize = 80;
+const MAX_PROGRESS_LINE_CHARS: usize = 78;
 
 /// Cross-harness coding-agent plugin synchronizer CLI.
 #[derive(Debug, Parser)]
@@ -609,12 +609,23 @@ fn format_spinner_line(frame: &str, prefix: &str, message: &str, color: bool) ->
     } else {
         frame.to_string()
     };
+    let frame_cols = frame.chars().count() + 1;
     let single_line = message.replace(['\r', '\n'], " ");
     let trimmed = single_line.trim();
     if trimmed.is_empty() {
         format!("\r\x1b[2K{styled_frame} {prefix}...")
+    } else if prefix.is_empty()
+        || trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        let max_msg_chars = MAX_PROGRESS_LINE_CHARS.saturating_sub(frame_cols);
+        let display_msg = truncate_display(trimmed, max_msg_chars);
+        format!("\r\x1b[2K{styled_frame} {display_msg}")
     } else {
-        let display_msg = truncate_display(trimmed, MAX_PROGRESS_MESSAGE_CHARS);
+        let overhead = frame_cols + prefix.chars().count() + 4;
+        let max_msg_chars = MAX_PROGRESS_LINE_CHARS.saturating_sub(overhead);
+        let display_msg = truncate_display(trimmed, max_msg_chars);
         format!("\r\x1b[2K{styled_frame} {prefix}... {display_msg}")
     }
 }
@@ -622,8 +633,10 @@ fn format_spinner_line(frame: &str, prefix: &str, message: &str, color: bool) ->
 fn truncate_display(s: &str, max_chars: usize) -> Cow<'_, str> {
     if s.chars().count() <= max_chars {
         Cow::Borrowed(s)
+    } else if max_chars <= 3 {
+        Cow::Owned(s.chars().take(max_chars).collect())
     } else {
-        let keep = max_chars.saturating_sub(3);
+        let keep = max_chars - 3;
         let mut out: String = s.chars().take(keep).collect();
         out.push_str("...");
         Cow::Owned(out)
@@ -1393,7 +1406,11 @@ fn cmd_rm(user_home: &Path, paths: &TackPaths, args: RmArgs) -> Result<ExitCode>
             non_interactive: args.non_interactive,
         };
 
-        match adapter.unwire(&mut adapter_ctx, &target_id, &home, &args.tack_id, &rec) {
+        let unwire_res = adapter.unwire(&mut adapter_ctx, &target_id, &home, &args.tack_id, &rec);
+        for notice in state.take_notices() {
+            eprintln!("warning: {notice}");
+        }
+        match unwire_res {
             Ok(()) => {
                 state.checkpoint_record(&paths.state_path, &target_id, &args.tack_id, None)?;
                 println!("unwired `{}` from `{target_id}`", args.tack_id);
@@ -2179,17 +2196,24 @@ fn render_sync_report_streams(
         .filter(|a| a.applied && a.error.is_none())
         .count();
     let planned_count = report.actions.iter().filter(|a| a.error.is_none()).count();
+    let cancelled_init = !report.dry_run
+        && !report.config_saved
+        && applied_count == 0
+        && report.proposed_toml.is_some();
     let scope_paren = format_scope_paren(report.plugin_count, report.target_count, stdout_color);
-    let action_target_count = if report.target_count > 0 {
-        report.target_count
-    } else {
-        report
-            .actions
-            .iter()
-            .filter_map(|a| a.target_id.as_deref())
-            .collect::<BTreeSet<_>>()
-            .len()
-    };
+    let action_target_count = report
+        .actions
+        .iter()
+        .filter(|a| {
+            if report.dry_run {
+                a.error.is_none()
+            } else {
+                a.applied && a.error.is_none()
+            }
+        })
+        .filter_map(|a| a.target_id.as_deref())
+        .collect::<BTreeSet<_>>()
+        .len();
     let across_targets = if action_target_count > 0 {
         format!(
             " across {}",
@@ -2241,32 +2265,25 @@ fn render_sync_report_streams(
                 pluralize(planned_count, "planned change", "planned changes")
             );
         }
+    } else if cancelled_init {
+        let sym = style_token("·", "\x1b[2m", stdout_color);
+        let _ = writeln!(out, "{sym} {title} cancelled — no files written");
     } else if report.actions.is_empty() && !report.config_saved {
-        if report.proposed_toml.is_some() {
-            let sym = style_token("·", "\x1b[2m", stdout_color);
-            let _ = writeln!(out, "{sym} {title} cancelled — no files written");
-        } else {
-            let sym = style_token("✔", "\x1b[32m", stdout_color);
-            let _ = writeln!(
-                out,
-                "{sym} {title} complete — everything up to date{scope_paren}"
-            );
-        }
+        let sym = style_token("✔", "\x1b[32m", stdout_color);
+        let _ = writeln!(
+            out,
+            "{sym} {title} complete — everything up to date{scope_paren}"
+        );
     } else if applied_count == 0 && report.config_saved {
         let sym = style_token("✔", "\x1b[32m", stdout_color);
         let _ = writeln!(out, "{sym} {title}: saved tack.toml{scope_paren}");
     } else if applied_count == 0 {
-        if report.proposed_toml.is_some() {
-            let sym = style_token("·", "\x1b[2m", stdout_color);
-            let _ = writeln!(out, "{sym} {title} cancelled — no files written");
-        } else {
-            let sym = style_token("·", "\x1b[2m", stdout_color);
-            let _ = writeln!(
-                out,
-                "{sym} {title} complete — 0 changes applied ({} skipped){scope_paren}",
-                report.actions.len()
-            );
-        }
+        let sym = style_token("·", "\x1b[2m", stdout_color);
+        let _ = writeln!(
+            out,
+            "{sym} {title} complete — 0 changes applied ({} skipped){scope_paren}",
+            report.actions.len()
+        );
     } else {
         let sym = style_token("✔", "\x1b[32m", stdout_color);
         let _ = writeln!(
@@ -2276,17 +2293,19 @@ fn render_sync_report_streams(
         );
     }
 
-    for action in &report.actions {
-        let sym = if action.error.is_some() {
-            style_token("✗", "\x1b[31m", stdout_color)
-        } else if report.dry_run {
-            style_token("→", "\x1b[36m", stdout_color)
-        } else if action.applied {
-            style_token("+", "\x1b[32m", stdout_color)
-        } else {
-            style_token("·", "\x1b[2m", stdout_color)
-        };
-        let _ = writeln!(out, "  {sym} {}", action.description);
+    if !cancelled_init {
+        for action in &report.actions {
+            let sym = if action.error.is_some() {
+                style_token("✗", "\x1b[31m", stdout_color)
+            } else if report.dry_run {
+                style_token("→", "\x1b[36m", stdout_color)
+            } else if action.applied {
+                style_token("+", "\x1b[32m", stdout_color)
+            } else {
+                style_token("·", "\x1b[2m", stdout_color)
+            };
+            let _ = writeln!(out, "  {sym} {}", action.description);
+        }
     }
 
     if !report.warnings.is_empty() {
@@ -3403,12 +3422,95 @@ mod tests {
             config_saved: false,
             plugin_count: 1,
             target_count: 1,
+            actions: vec![SyncAction {
+                phase: 3,
+                kind: ActionKind::AdoptSource,
+                target_id: Some("claude".into()),
+                plugin_id: Some("demo".into()),
+                description: "adopted `demo` from ~/projects/demo".into(),
+                applied: false,
+                error: None,
+            }],
             ..Default::default()
         };
         let (out, err) = render_sync_report("init", &cancelled_init, false);
         assert!(out.contains("Init cancelled — no files written"), "{out:?}");
         assert!(!out.contains("everything up to date"), "{out:?}");
+        assert!(!out.contains("adopted"), "{out:?}");
+        assert!(!out.contains("· adopted"), "{out:?}");
         assert!(err.is_empty(), "{err:?}");
+
+        // 7. Distinct affected target counts vs configured target_count.
+        let single_target_applied = SyncReport {
+            dry_run: false,
+            plugin_count: 1,
+            target_count: 6,
+            actions: vec![
+                SyncAction {
+                    phase: 5,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("claude".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "wired `demo` onto `claude` (enabled=true)".into(),
+                    applied: true,
+                    error: None,
+                },
+                SyncAction {
+                    phase: 4,
+                    kind: ActionKind::WireSource,
+                    target_id: Some("codex".into()),
+                    plugin_id: Some("demo".into()),
+                    description: "skipped conflict on `codex`".into(),
+                    applied: false,
+                    error: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let (out, _) = render_sync_report("sync", &single_target_applied, false);
+        assert!(out.contains("Synced 1 change across 1 target"), "{out:?}");
+        assert!(!out.contains("across 6 targets"), "{out:?}");
+
+        let config_only_applied = SyncReport {
+            dry_run: false,
+            config_saved: true,
+            plugin_count: 1,
+            target_count: 6,
+            actions: vec![SyncAction {
+                phase: 4,
+                kind: ActionKind::DisableInConfig,
+                target_id: None,
+                plugin_id: Some("demo".into()),
+                description: "set `[plugins.demo].enabled = false`".into(),
+                applied: true,
+                error: None,
+            }],
+            ..Default::default()
+        };
+        let (out, _) = render_sync_report("sync", &config_only_applied, false);
+        assert!(out.contains("Synced 1 change (saved tack.toml)"), "{out:?}");
+        assert!(!out.contains("across"), "{out:?}");
+
+        let single_target_dry = SyncReport {
+            dry_run: true,
+            plugin_count: 1,
+            target_count: 6,
+            actions: vec![SyncAction {
+                phase: 5,
+                kind: ActionKind::WireSource,
+                target_id: Some("claude".into()),
+                plugin_id: Some("demo".into()),
+                description: "would wire `demo` onto `claude` (enabled=true)".into(),
+                applied: false,
+                error: None,
+            }],
+            ..Default::default()
+        };
+        let (out, _) = render_sync_report("sync", &single_target_dry, false);
+        assert!(
+            out.contains("Dry run: 1 planned change across 1 target"),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -3422,8 +3524,20 @@ mod tests {
         );
 
         progress.update("Scanning targets (1/4: demo)...");
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        let rendered_first = sink.snapshot();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut rendered_first = sink.snapshot();
+        let mut braille_seen;
+        loop {
+            braille_seen = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                .iter()
+                .filter(|frame| rendered_first.contains(*frame))
+                .count();
+            if braille_seen >= 2 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rendered_first = sink.snapshot();
+        }
         assert!(
             rendered_first.contains("\r\x1b[2K"),
             "expected clear+render sequence: {rendered_first:?}"
@@ -3432,10 +3546,6 @@ mod tests {
             rendered_first.contains("Syncing... Scanning targets (1/4: demo)..."),
             "expected prefix and message: {rendered_first:?}"
         );
-        let braille_seen = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-            .iter()
-            .filter(|frame| rendered_first.contains(*frame))
-            .count();
         assert!(
             braille_seen >= 2,
             "expected ticker thread to advance across multiple Braille frames: {rendered_first:?}"
@@ -3497,5 +3607,55 @@ mod tests {
             colored_rendered.ends_with("\r\x1b[2K"),
             "{colored_rendered:?}"
         );
+    }
+
+    fn strip_spinner_controls(s: &str) -> String {
+        s.replace("\r\x1b[2K", "")
+            .replace("\x1b[36m", "")
+            .replace("\x1b[0m", "")
+    }
+
+    #[test]
+    fn format_spinner_line_deduplicates_prefix_and_caps_visible_width() {
+        let dedup_exact = format_spinner_line(
+            "⠋",
+            "Checking status",
+            "Checking status (1/3: demo)...",
+            false,
+        );
+        assert_eq!(dedup_exact, "\r\x1b[2K⠋ Checking status (1/3: demo)...");
+
+        let dedup_case = format_spinner_line(
+            "⠋",
+            "Checking status",
+            "checking status (1/3: demo)...",
+            false,
+        );
+        assert_eq!(dedup_case, "\r\x1b[2K⠋ checking status (1/3: demo)...");
+
+        let long_dedup = format_spinner_line(
+            "⠋",
+            "Checking status",
+            &format!("Checking status {}", "a".repeat(120)),
+            true,
+        );
+        let long_dedup_visible = strip_spinner_controls(&long_dedup);
+        assert!(!long_dedup_visible.contains("Checking status..."));
+        assert!(
+            long_dedup_visible.chars().count() <= 78,
+            "expected <= 78 visible chars, got {}: {long_dedup_visible:?}",
+            long_dedup_visible.chars().count()
+        );
+        assert!(long_dedup_visible.ends_with("..."));
+
+        let long_prefixed = format_spinner_line("⠋", "Checking status", &"b".repeat(120), true);
+        let long_prefixed_visible = strip_spinner_controls(&long_prefixed);
+        assert!(long_prefixed_visible.starts_with("⠋ Checking status... "));
+        assert!(
+            long_prefixed_visible.chars().count() <= 78,
+            "expected <= 78 visible chars, got {}: {long_prefixed_visible:?}",
+            long_prefixed_visible.chars().count()
+        );
+        assert!(long_prefixed_visible.ends_with("..."));
     }
 }

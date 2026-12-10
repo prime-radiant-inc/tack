@@ -5222,4 +5222,234 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
         !plain_stderr.contains("\x1b[") && !plain_stderr.contains('\r'),
         "piped status stderr must contain zero ANSI/CR noise: {plain_stderr:?}"
     );
+
+    // Seed non-empty Claude plugin data directory so `tack rm` drains adapter notice to stderr.
+    h.env.write_file(
+        h.env
+            .claude_home()
+            .join("plugins/data/hookplug-hookplug-local/cache.db"),
+        "nonempty-data",
+    );
+    let rm_out = h.run(&["rm", "hookplug", "--non-interactive"]);
+    assert!(
+        rm_out.status.success(),
+        "tack rm failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let rm_stderr = String::from_utf8_lossy(&rm_out.stderr);
+    assert!(
+        rm_stderr.contains("warning: preserving non-empty Claude plugin data directory"),
+        "expected cmd_rm to drain adapter notice to stderr, got: {rm_stderr:?}"
+    );
+    assert!(
+        !rm_stderr.contains("tack: notice:"),
+        "expected notice without redundant prefix: {rm_stderr:?}"
+    );
+}
+
+#[test]
+fn test_reconcile_sync_drains_kimi_running_notice_and_emits_clone_progress() {
+    // 1. Kimi running-process notices emitted during wire/set_enabled/unwire land in report.warnings.
+    let env = TestEnv::new();
+    init_all_default_targets(&env);
+    create_portable_git_plugin(&env, "projects/devkit", "devkit", None, true);
+    write_base_config(
+        &env,
+        r#"
+[plugins.devkit]
+kind = "source"
+path = "~/projects/devkit"
+enabled = true
+"#,
+    );
+
+    let runner = make_multi_harness_runner(&env);
+    let adapters = AdapterRegistry::with_kimi_process_detector(Box::new(|_| true));
+    let ctx = ReconcileContext {
+        user_home: &env.home,
+        paths: &env.paths,
+        runner: &runner,
+        adapters: &adapters,
+    };
+
+    let wire_log = Arc::new(Mutex::new(Vec::new()));
+    let mut wire_progress = RecordingProgress::with_log(Arc::clone(&wire_log));
+    let wire_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions {
+            non_interactive: true,
+            ..Default::default()
+        },
+        &mut NonInteractivePromptIo,
+        &mut wire_progress,
+    )
+    .expect("kimi-running wire sync succeeds");
+    assert!(!wire_report.has_errors(), "{wire_report:?}");
+    assert!(
+        wire_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
+        "expected Kimi running-process notice in report.warnings, got: {:?}",
+        wire_report.warnings
+    );
+
+    // Disable devkit -> set_enabled while Kimi is running also emits notice into report.warnings.
+    let mut doc = ConfigDoc::load(&env.paths.config_path).unwrap();
+    doc.set_plugin_enabled("devkit", false).unwrap();
+    let mut backups = env.backup_session();
+    doc.save(&mut backups, &env.paths.config_path).unwrap();
+
+    let disable_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions {
+            non_interactive: true,
+            ..Default::default()
+        },
+        &mut NonInteractivePromptIo,
+        &mut RecordingProgress::default(),
+    )
+    .expect("kimi-running disable sync succeeds");
+    assert!(!disable_report.has_errors(), "{disable_report:?}");
+    assert!(
+        disable_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
+        "expected Kimi running-process notice on disable, got: {:?}",
+        disable_report.warnings
+    );
+
+    // Remove devkit from tack.toml -> orphan unwire while Kimi is running also drains notice,
+    // and notices emitted before an Err outcome (failing Claude uninstall) are still preserved.
+    env.write_file(
+        env.claude_home()
+            .join("plugins/data/devkit-devkit-local/cache.db"),
+        "nonempty-data",
+    );
+    runner.set_handler(|spec, _cwd| {
+        if spec.program == "claude"
+            && spec.args.first().map(String::as_str) == Some("plugin")
+            && spec.args.get(1).map(String::as_str) == Some("uninstall")
+        {
+            return Ok(CommandOutput {
+                success: false,
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: "simulated claude uninstall failure".to_string(),
+            });
+        }
+        Ok(CommandOutput {
+            success: true,
+            status_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    });
+    let mut doc = ConfigDoc::load(&env.paths.config_path).unwrap();
+    assert!(doc.remove_plugin("devkit").unwrap());
+    doc.save(&mut backups, &env.paths.config_path).unwrap();
+    let mut orphan_prompt = ScriptedPromptIo {
+        orphan_resolution: Some(OrphanResolution::UnwireManaged),
+        ..Default::default()
+    };
+    let unwire_report = reconcile_sync_with_progress(
+        &ctx,
+        &SyncOptions::default(),
+        &mut orphan_prompt,
+        &mut RecordingProgress::default(),
+    )
+    .expect("kimi-running orphan unwire sync returns report");
+    assert!(
+        unwire_report.target_errors.contains_key("claude"),
+        "expected claude target error from simulated uninstall failure: {unwire_report:?}"
+    );
+    assert!(
+        unwire_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
+        "expected Kimi running-process notice on unwire, got: {:?}",
+        unwire_report.warnings
+    );
+    assert!(
+        unwire_report.warnings.iter().any(|w| w
+            .contains("preserving non-empty Claude plugin data directory")
+            && !w.starts_with("tack: notice:")),
+        "expected Claude notice emitted before Err to survive in report.warnings, got: {:?}",
+        unwire_report.warnings
+    );
+
+    // 2. Phase 3 git adoption resumes progress with `Cloning <native_id>...` before cloning.
+    let clone_env = TestEnv::new();
+    init_all_default_targets(&clone_env);
+    create_portable_git_plugin(
+        &clone_env,
+        "projects/remoteplug-local",
+        "remoteplug",
+        Some("https://github.com/org-local/remoteplug.git"),
+        true,
+    );
+    let upstream = create_portable_git_plugin(
+        &clone_env,
+        "upstream-org/remoteplug",
+        "remoteplug",
+        None,
+        true,
+    );
+    let bare_repo = clone_env
+        .paths
+        .repos_dir
+        .join("github.com/org-other/remoteplug.git");
+    std::fs::create_dir_all(bare_repo.parent().unwrap()).unwrap();
+    let file_url = format!("file://{}", upstream.display());
+    run_git(
+        bare_repo.parent().unwrap(),
+        &["clone", "--bare", &file_url, bare_repo.to_str().unwrap()],
+    );
+    write_base_config(&clone_env, "");
+    install_claude_user_plugin(
+        &clone_env.claude_home(),
+        "remoteplug@mp",
+        "mp",
+        serde_json::json!({"source": "url", "url": "https://github.com/org-other/remoteplug.git"}),
+        None,
+        true,
+    );
+    let clone_runner = make_multi_harness_runner(&clone_env);
+    let clone_adapters = default_registries();
+    let clone_ctx = ReconcileContext {
+        user_home: &clone_env.home,
+        paths: &clone_env.paths,
+        runner: &clone_runner,
+        adapters: &clone_adapters,
+    };
+    let clone_log = Arc::new(Mutex::new(Vec::new()));
+    let mut clone_progress = RecordingProgress::with_log(Arc::clone(&clone_log));
+    let mut clone_prompt = ScriptedPromptIo {
+        ambiguous_choice: Some(None),
+        calls: Arc::clone(&clone_log),
+        ..Default::default()
+    };
+    let clone_report = reconcile_sync_with_progress(
+        &clone_ctx,
+        &SyncOptions::default(),
+        &mut clone_prompt,
+        &mut clone_progress,
+    )
+    .expect("remote git adoption with progress succeeds");
+    assert!(!clone_report.has_errors(), "{clone_report:?}");
+    let clone_events = clone_log.lock().unwrap().clone();
+    let ambig_idx = clone_events
+        .iter()
+        .position(|e| e.starts_with("ambiguous:remoteplug:"))
+        .expect("expected ambiguous prompt event");
+    let clone_idx = clone_events
+        .iter()
+        .position(|e| e == "update:Cloning remoteplug...")
+        .expect("expected Cloning remoteplug... progress update");
+    assert!(
+        clone_idx > ambig_idx,
+        "expected Cloning update after prompt pause/resume, got {clone_events:?}"
+    );
 }
