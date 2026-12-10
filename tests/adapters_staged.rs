@@ -5885,3 +5885,188 @@ fn test_qwen_install_local_from_staged_reenables_retained_disabled_store_entry()
         TargetStatus::Live(_)
     ));
 }
+
+#[test]
+fn test_codex_case_a_cleans_shadowing_non_tack_plugin_and_preserves_user_marketplace() {
+    let env = TestEnv::new();
+    let codex_home = init_codex_home(&env);
+
+    let repo_root = create_codex_case_a_plugin(
+        &env,
+        "projects/skills-only",
+        r#"{"name":"skills-only","version":"1.0.0","hooks":{}}"#,
+    );
+    let det = detect_plugin(&repo_root).unwrap();
+    assert!(matches!(
+        det.codex.as_ref().unwrap().mode,
+        CodexMode::SkillsLink { .. }
+    ));
+
+    let config_path = codex_home.join("config.toml");
+    let initial_config = r#"[marketplaces.user-dev]
+source_type = "git"
+source = "https://github.com/example/user-dev.git"
+
+[plugins."skills-only@user-dev"]
+enabled = true
+
+[plugins."other@user-dev"]
+enabled = true
+"#;
+    env.write_file(&config_path, initial_config);
+    env.write_file(
+        codex_home.join("plugins/cache/user-dev/skills-only/1.0.0/skills/build/SKILL.md"),
+        "cached skills-only\n",
+    );
+    env.write_file(
+        codex_home.join("plugins/cache/user-dev/other/1.0.0/SKILL.md"),
+        "cached other\n",
+    );
+
+    let adapter = CodexAdapter;
+    let guard = env.source_protection(vec![repo_root.clone()]);
+    let mut backups = env.backup_session();
+    let runner = RecordingRunner::new();
+    let mut state = env.new_state();
+
+    let spec = PluginSpec::Source {
+        path: Some("~/projects/skills-only".to_string()),
+        git: None,
+        rev: None,
+        subpath: None,
+        enabled: true,
+        exclude_targets: Vec::new(),
+    };
+
+    // 1. Fail-closed safety: a regular non-symlink dir at <CODEX_HOME>/skills/skills-only
+    //    must reject wire_source BEFORE editing config.toml or deleting cached plugin entries.
+    let blocking_skill_dir = codex_home.join("skills/skills-only");
+    env.write_file(blocking_skill_dir.join("SKILL.md"), "user local skill");
+    {
+        let mut ctx = AdapterContext {
+            paths: &env.paths,
+            guard: &guard,
+            backups: &mut backups,
+            runner: &runner,
+            state: &mut state,
+            non_interactive: true,
+        };
+        let err = adapter
+            .wire_source(&mut ctx, "codex", &codex_home, "skills-only", &det, true)
+            .unwrap_err();
+        assert!(
+            matches!(err, TackError::InvalidPath { .. }),
+            "expected InvalidPath for blocking skill dir, got {err:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&config_path).unwrap(),
+        initial_config,
+        "fail-closed error must leave config.toml untouched"
+    );
+    assert!(
+        codex_home
+            .join("plugins/cache/user-dev/skills-only/1.0.0/skills/build/SKILL.md")
+            .is_file(),
+        "fail-closed error must leave cache intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(blocking_skill_dir.join("SKILL.md")).unwrap(),
+        "user local skill"
+    );
+
+    // 2. Remove the blocking skill dir -> status reports SnapshotDrift for the shadowing plugin.
+    std::fs::remove_dir_all(&blocking_skill_dir).unwrap();
+    let drift = adapter
+        .status(
+            "codex",
+            &codex_home,
+            "skills-only",
+            &spec,
+            Some(&det),
+            &state,
+        )
+        .unwrap();
+    assert!(
+        matches!(drift, TargetStatus::SnapshotDrift(_)),
+        "expected SnapshotDrift for shadowing user-dev plugin, got {drift:?}"
+    );
+
+    // 3. wire_source cleans the shadowing plugin + its cache dir while preserving [marketplaces.user-dev]
+    //    and [plugins."other@user-dev"], and installs the live Case A skill symlink.
+    let rec = {
+        let mut ctx = AdapterContext {
+            paths: &env.paths,
+            guard: &guard,
+            backups: &mut backups,
+            runner: &runner,
+            state: &mut state,
+            non_interactive: true,
+        };
+        adapter
+            .wire_source(&mut ctx, "codex", &codex_home, "skills-only", &det, true)
+            .unwrap()
+    };
+    assert_eq!(rec.mode, SyncMode::CodexSkillsLink);
+    assert_eq!(rec.disposition, Disposition::ManagedActive);
+
+    let updated_cfg: toml_edit::DocumentMut = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let plugins_tbl = updated_cfg["plugins"].as_table_like().unwrap();
+    assert!(
+        plugins_tbl.get("skills-only@user-dev").is_none(),
+        "shadowing plugin entry must be removed from config.toml: {updated_cfg}"
+    );
+    assert!(
+        plugins_tbl.get("other@user-dev").is_some(),
+        "unrelated plugin entry must remain intact: {updated_cfg}"
+    );
+    let mps_tbl = updated_cfg["marketplaces"].as_table_like().unwrap();
+    assert_eq!(
+        mps_tbl
+            .get("user-dev")
+            .and_then(|m| m.get("source_type"))
+            .and_then(|v| v.as_str()),
+        Some("git"),
+        "user-owned [marketplaces.user-dev] must remain intact: {updated_cfg}"
+    );
+
+    assert!(
+        !codex_home
+            .join("plugins/cache/user-dev/skills-only")
+            .exists(),
+        "shadowing plugin cache dir must be removed"
+    );
+    assert!(
+        codex_home
+            .join("plugins/cache/user-dev/other/1.0.0/SKILL.md")
+            .is_file(),
+        "unrelated cached plugin must remain intact"
+    );
+
+    let link_path = codex_home.join("skills/skills-only");
+    assert!(
+        std::fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::canonicalize(&link_path).unwrap(),
+        repo_root.join("skills")
+    );
+
+    let post_status = adapter
+        .status(
+            "codex",
+            &codex_home,
+            "skills-only",
+            &spec,
+            Some(&det),
+            &state,
+        )
+        .unwrap();
+    assert_eq!(post_status, TargetStatus::Live(repo_root));
+}

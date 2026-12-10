@@ -2955,6 +2955,48 @@ else:
         );
 
         write_exec(
+            "evener",
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+xdg = Path(os.environ["XDG_CONFIG_HOME"])
+plugins_dir = xdg / "evener" / "plugins"
+installed_path = plugins_dir / "installed_plugins.json"
+
+def load_json(p):
+    if p.exists() and p.read_text().strip():
+        return json.loads(p.read_text())
+    return {}
+
+def save_json(p, data):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2) + "\n")
+
+args = sys.argv[1:]
+if len(args) == 4 and args[:3] == ["plugin", "install", "--yes"]:
+    sel = args[3]
+    plugin_name, mp_name = sel.rsplit("@", 1)
+    cache_dir = plugins_dir / "cache" / mp_name / plugin_name / "1.0.0"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    installed = load_json(installed_path)
+    installed["version"] = 2
+    plugins = installed.setdefault("plugins", {})
+    plugins[sel] = [{
+        "installPath": str(cache_dir),
+        "version": "1.0.0",
+        "installedAt": "2026-12-10T00:00:00.000Z",
+        "lastUpdated": "2026-12-10T00:00:00.000Z",
+        "enabled": True,
+    }]
+    save_json(installed_path, installed)
+else:
+    sys.stderr.write(f"unexpected evener args: {args}\n")
+    sys.exit(2)
+"#,
+        );
+
+        write_exec(
             "pgrep",
             r#"#!/usr/bin/env python3
 import os, sys
@@ -4270,5 +4312,416 @@ fn test_non_interactive_bootstrap_merges_official_catalog_installs_across_target
             catalog: expected_catalog,
             exclude_targets: Vec::new(),
         })
+    );
+}
+
+#[test]
+fn test_reconcile_clears_obsolete_pending_ops_when_unsupported_respecting_filters() {
+    let env = TestEnv::new();
+    init_all_default_targets(&env);
+
+    create_portable_git_plugin(&env, "projects/other-plugin", "other-plugin", None, true);
+    let claude_only_root = env.home.join("projects/claude-only");
+    env.write_file(
+        claude_only_root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"claude-only","version":"1.0.0"}"#,
+    );
+    env.write_file(
+        claude_only_root.join(".claude-plugin/marketplace.json"),
+        r#"{"name":"claude-only-local","plugins":[{"name":"claude-only","source":"./"}]}"#,
+    );
+
+    write_base_config(
+        &env,
+        r#"
+[plugins.github]
+kind = "catalog"
+enabled = true
+
+[plugins.github.catalog]
+claude = "github@claude-plugins-official"
+
+[plugins.other-plugin]
+kind = "source"
+path = "~/projects/other-plugin"
+enabled = true
+
+[plugins.claude-only]
+kind = "source"
+path = "~/projects/claude-only"
+enabled = true
+
+[plugins.broken-source]
+kind = "source"
+path = "~/projects/does-not-exist"
+enabled = true
+"#,
+    );
+
+    let mut state = TackState::load_or_new(&env.paths.state_path, &env.paths.config_path).unwrap();
+    for (plugin_key, action) in [
+        ("github", "wire_catalog"),
+        ("other-plugin", "wire_source"),
+        ("claude-only", "wire_source"),
+        ("broken-source", "wire_source"),
+    ] {
+        state
+            .begin_op(
+                &env.paths.state_path,
+                PendingOp {
+                    target_id: "agy".to_string(),
+                    plugin_key: plugin_key.to_string(),
+                    action: action.to_string(),
+                    started_at: "2026-12-10T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+    }
+    assert!(state.record("agy", "github").is_none());
+
+    let runner = make_multi_harness_runner(&env);
+    let adapters = default_registries();
+    let ctx = ReconcileContext {
+        user_home: &env.home,
+        paths: &env.paths,
+        runner: &runner,
+        adapters: &adapters,
+    };
+
+    // 1. Filtered sync (`--plugin github`): clears `(agy, github)` while leaving
+    //    filtered-out `(agy, other-plugin)`, `(agy, claude-only)`, and `(agy, broken-source)`.
+    let r1 = reconcile_sync(
+        &ctx,
+        &SyncOptions {
+            non_interactive: true,
+            filter_plugins: vec!["github".to_string()],
+            ..Default::default()
+        },
+        &mut PanickingPromptIo,
+    )
+    .unwrap();
+    assert!(!r1.has_errors(), "{r1:?}");
+
+    let state1 = TackState::load_or_new(&env.paths.state_path, &env.paths.config_path).unwrap();
+    let pending1: Vec<(&str, &str)> = state1
+        .pending_ops()
+        .iter()
+        .map(|op| (op.target_id.as_str(), op.plugin_key.as_str()))
+        .collect();
+    assert!(
+        !pending1.contains(&("agy", "github")),
+        "obsolete Unsupported `(agy, github)` pending op must be cleared: {pending1:?}"
+    );
+    assert!(
+        pending1.contains(&("agy", "other-plugin")),
+        "filtered-out `(agy, other-plugin)` pending op must remain: {pending1:?}"
+    );
+    assert!(
+        pending1.contains(&("agy", "claude-only")),
+        "filtered-out `(agy, claude-only)` pending op must remain: {pending1:?}"
+    );
+    assert!(
+        pending1.contains(&("agy", "broken-source")),
+        "filtered-out `(agy, broken-source)` pending op must remain: {pending1:?}"
+    );
+
+    // 2. Unfiltered sync: clears healthy Unsupported `(agy, claude-only)` and converged `(agy, other-plugin)`,
+    //    while keeping `(agy, broken-source)` whose plugin_root was unreadable.
+    let r2 = reconcile_sync(
+        &ctx,
+        &SyncOptions {
+            non_interactive: true,
+            ..Default::default()
+        },
+        &mut PanickingPromptIo,
+    )
+    .unwrap();
+    assert!(
+        r2.plugin_errors.contains_key("broken-source"),
+        "expected plugin_error for broken-source: {r2:?}"
+    );
+
+    let state2 = TackState::load_or_new(&env.paths.state_path, &env.paths.config_path).unwrap();
+    let pending2: Vec<(&str, &str)> = state2
+        .pending_ops()
+        .iter()
+        .map(|op| (op.target_id.as_str(), op.plugin_key.as_str()))
+        .collect();
+    assert_eq!(
+        pending2,
+        vec![("agy", "broken-source")],
+        "expected only `(agy, broken-source)` to remain in pending_ops: {pending2:?}"
+    );
+}
+
+#[test]
+fn test_evener_end_to_end_cli_init_sync_add_rm_and_doctor() {
+    let h = CliTestHarness::new();
+    let evener_home = h.env.init_evener();
+
+    // Pre-existing live in-place plugin (with local marketplace.json).
+    let inplace_root =
+        create_portable_git_plugin(&h.env, "projects/inplace-plug", "inplace-plug", None, true);
+    h.env.write_file(
+        evener_home.join("plugins/known_marketplaces.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "inplace-plug-local": {
+                "source": { "source": "directory", "path": inplace_root },
+                "installLocation": inplace_root,
+                "lastUpdated": "2026-12-10T00:00:00.000Z"
+            },
+            "cached-mp": {
+                "source": { "source": "url", "url": "https://github.com/example/cached-plug.git" },
+                "installLocation": evener_home.join("plugins/marketplaces/cached-mp"),
+                "lastUpdated": "2026-01-01T00:00:00.000Z"
+            }
+        }))
+        .unwrap(),
+    );
+
+    // Pre-existing cached plugin (no local marketplace.json -> wrapper mode after sync).
+    let cached_root = create_portable_git_plugin(
+        &h.env,
+        "projects/cached-plug",
+        "cached-plug",
+        Some("https://github.com/example/cached-plug.git"),
+        true,
+    );
+    std::fs::remove_file(cached_root.join(".claude-plugin/marketplace.json")).unwrap();
+    run_git(&cached_root, &["add", "-A"]);
+    run_git(&cached_root, &["commit", "-m", "drop marketplace.json"]);
+
+    let stale_cache_dir = evener_home.join("plugins/cache/cached-mp/cached-plug/1.0.0");
+    std::fs::create_dir_all(&stale_cache_dir).unwrap();
+    h.env.write_file(
+        evener_home.join("plugins/installed_plugins.json"),
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "inplace-plug@inplace-plug-local": [{
+                    "installPath": inplace_root,
+                    "version": "1.0.0",
+                    "installedAt": "2026-12-10T00:00:00.000Z",
+                    "lastUpdated": "2026-12-10T00:00:00.000Z",
+                    "enabled": true,
+                    "autoUpgrade": false,
+                    "source": { "source": "directory", "path": "./", "rel": true }
+                }],
+                "cached-plug@cached-mp": [{
+                    "installPath": stale_cache_dir,
+                    "version": "1.0.0",
+                    "installedAt": "2026-01-01T00:00:00.000Z",
+                    "lastUpdated": "2026-01-01T00:00:00.000Z",
+                    "enabled": true,
+                    "autoUpgrade": true
+                }]
+            }
+        }))
+        .unwrap(),
+    );
+
+    // 1. `tack init --non-interactive` registers [targets.evener] and adopts both plugins.
+    let init_out = h.run(&["init", "--non-interactive"]);
+    assert!(
+        init_out.status.success(),
+        "tack init failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let cfg = ConfigDoc::load(&h.env.paths.config_path).unwrap();
+    assert_eq!(
+        cfg.parsed().targets.get("evener").map(|t| t.kind),
+        Some(TargetKind::Evener),
+        "generated tack.toml must include [targets.evener]: {:?}",
+        cfg.parsed().targets
+    );
+    assert!(cfg.parsed().plugins.contains_key("inplace-plug"));
+    assert!(cfg.parsed().plugins.contains_key("cached-plug"));
+
+    // 2. `tack sync --non-interactive` migrates `cached-plug` from cache to live in-place.
+    let sync_out = h.run(&["sync", "--non-interactive"]);
+    assert!(
+        sync_out.status.success(),
+        "tack sync failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&sync_out.stdout),
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let installed_after_sync = h
+        .env
+        .read_json(evener_home.join("plugins/installed_plugins.json"));
+    let plugins_obj = installed_after_sync["plugins"].as_object().unwrap();
+    assert!(!plugins_obj.contains_key("cached-plug@cached-mp"));
+    let migrated = plugins_obj["cached-plug@tack-cached-plug"]
+        .as_array()
+        .unwrap()
+        .first()
+        .unwrap();
+    assert_eq!(
+        migrated["installPath"].as_str(),
+        Some(cached_root.to_str().unwrap())
+    );
+    assert_eq!(migrated["autoUpgrade"].as_bool(), Some(false));
+    assert_eq!(
+        migrated["installedAt"].as_str(),
+        Some("2026-01-01T00:00:00.000Z")
+    );
+    assert!(
+        h.env
+            .paths
+            .evener_mp_dir
+            .join("tack-cached-plug/.claude-plugin/marketplace.json")
+            .is_file()
+    );
+
+    // 3. `tack add --catalog linear --evener linear@claude-plugins-official --non-interactive`
+    let add_cat = h.run(&[
+        "add",
+        "--catalog",
+        "linear",
+        "--evener",
+        "linear@claude-plugins-official",
+        "--non-interactive",
+    ]);
+    assert!(
+        add_cat.status.success(),
+        "tack add --catalog --evener failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&add_cat.stdout),
+        String::from_utf8_lossy(&add_cat.stderr)
+    );
+
+    // 4. `tack status --json` verifies `live` for source plugins and `catalog` for `linear` on `evener`.
+    let status_out = h.run(&["status", "--json"]);
+    assert!(status_out.status.success());
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let rows = status_json["rows"].as_array().unwrap();
+    let find_cell = |id: &str| {
+        rows.iter()
+            .find(|r| r["tack_id"] == id)
+            .unwrap_or_else(|| panic!("missing row for {id}"))["cells"]["evener"]
+            .clone()
+    };
+    assert_eq!(find_cell("inplace-plug")["status"], "live");
+    assert_eq!(find_cell("cached-plug")["status"], "live");
+    assert_eq!(find_cell("linear")["status"], "catalog");
+    assert_eq!(
+        find_cell("linear")["detail"],
+        "linear@claude-plugins-official"
+    );
+
+    // 5. `tack rm inplace-plug --keep-on evener --non-interactive` preserves Evener & marks retained_unmanaged.
+    let rm_out = h.run(&[
+        "rm",
+        "inplace-plug",
+        "--keep-on",
+        "evener",
+        "--non-interactive",
+    ]);
+    assert!(
+        rm_out.status.success(),
+        "tack rm --keep-on evener failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let cfg_after_rm = ConfigDoc::load(&h.env.paths.config_path).unwrap();
+    assert!(!cfg_after_rm.parsed().plugins.contains_key("inplace-plug"));
+    let installed_after_rm = h
+        .env
+        .read_json(evener_home.join("plugins/installed_plugins.json"));
+    assert!(
+        installed_after_rm["plugins"]
+            .as_object()
+            .unwrap()
+            .contains_key("inplace-plug@inplace-plug-local")
+    );
+    let state_after_rm =
+        TackState::load_or_new(&h.env.paths.state_path, &h.env.paths.config_path).unwrap();
+    assert_eq!(
+        state_after_rm
+            .record("evener", "inplace-plug")
+            .map(|r| r.disposition),
+        Some(Disposition::RetainedUnmanaged)
+    );
+
+    let resync_out = h.run(&["sync", "--non-interactive"]);
+    assert!(resync_out.status.success());
+    let cfg_after_resync = ConfigDoc::load(&h.env.paths.config_path).unwrap();
+    assert!(
+        !cfg_after_resync
+            .parsed()
+            .plugins
+            .contains_key("inplace-plug"),
+        "retained_unmanaged plugin on evener must not be re-adopted"
+    );
+
+    // 6. Git-backed worktree wired live into Evener (retained via --keep-on) is preserved by `tack doctor --prune`.
+    let git_work =
+        create_portable_git_plugin(&h.env, "upstream/git-evener", "git-evener", None, true);
+    let git_bare = h.env.tempdir.path().join("git-evener-bare.git");
+    run_git(
+        h.env.tempdir.path(),
+        &[
+            "clone",
+            "--bare",
+            git_work.to_str().unwrap(),
+            git_bare.to_str().unwrap(),
+        ],
+    );
+    let git_url = format!("file://{}", git_bare.display());
+    let add_git = h.run(&["add", &git_url, "--non-interactive"]);
+    assert!(
+        add_git.status.success(),
+        "tack add git-evener failed: {}",
+        String::from_utf8_lossy(&add_git.stderr)
+    );
+    let rm_git = h.run(&[
+        "rm",
+        "git-evener",
+        "--keep-on",
+        "evener",
+        "--non-interactive",
+    ]);
+    assert!(
+        rm_git.status.success(),
+        "tack rm git-evener --keep-on evener failed: {}",
+        String::from_utf8_lossy(&rm_git.stderr)
+    );
+    let installed_before_doctor = h
+        .env
+        .read_json(evener_home.join("plugins/installed_plugins.json"));
+    let evener_wt = PathBuf::from(
+        installed_before_doctor["plugins"]["git-evener@git-evener-local"][0]["installPath"]
+            .as_str()
+            .expect("git-evener installPath in Evener"),
+    );
+    assert!(
+        evener_wt.is_dir(),
+        "expected live worktree at {evener_wt:?}"
+    );
+
+    let stale_wt = h
+        .env
+        .paths
+        .worktrees_dir
+        .join("github.com/stale/repo/default");
+    std::fs::create_dir_all(stale_wt.join(".git")).unwrap();
+
+    let doctor_out = h.run(&["doctor", "--prune"]);
+    assert!(
+        doctor_out.status.success(),
+        "tack doctor --prune failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&doctor_out.stdout),
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        doctor_stdout.contains("[ok] binary `evener`:"),
+        "expected evener binary check in doctor output:\n{doctor_stdout}"
+    );
+    assert!(
+        evener_wt.is_dir(),
+        "tack doctor --prune must preserve git worktree wired live into Evener: {evener_wt:?}"
+    );
+    assert!(
+        !stale_wt.exists(),
+        "tack doctor --prune must remove unreferenced stale worktree"
     );
 }

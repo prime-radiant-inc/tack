@@ -499,10 +499,15 @@ impl CodexAdapter {
         enabled: bool,
     ) -> Result<PluginRecord> {
         let target_skills_dir = resolve_case_a_skills_dir(canon_root, skills_rel)?;
+        let skills_dir = skills_dir_path(home);
+        let link_path = skills_dir.join(native_name);
+        // Validate before mutating config.toml or cleaning cache so non-symlink dirs fail closed.
+        ensure_codex_skill_path_is_absent_or_symlink(&link_path)?;
+
         let config_path = config_toml_path(home);
         let (mut doc, prev_raw) = load_config_toml(&config_path)?;
 
-        cleanup_tack_case_b_entries(
+        cleanup_shadowing_case_b_entries(
             ctx,
             target_id,
             home,
@@ -512,9 +517,6 @@ impl CodexAdapter {
             &mut doc,
             &prev_raw,
         )?;
-
-        let skills_dir = skills_dir_path(home);
-        let link_path = skills_dir.join(native_name);
 
         if enabled {
             std::fs::create_dir_all(&skills_dir).map_err(|source| TackError::IoAt {
@@ -682,10 +684,10 @@ impl CodexAdapter {
     }
 }
 
-fn remove_codex_skill_symlink_only(path: &Path, guard: &SourceProtection) -> Result<()> {
+fn ensure_codex_skill_path_is_absent_or_symlink(path: &Path) -> Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(TackError::IoAt {
                 path: path.to_path_buf(),
@@ -694,7 +696,7 @@ fn remove_codex_skill_symlink_only(path: &Path, guard: &SourceProtection) -> Res
         }
     };
     if meta.file_type().is_symlink() {
-        return remove_entry_allow_external_symlink(path, guard);
+        return Ok(true);
     }
     Err(TackError::InvalidPath {
         path: path.to_path_buf(),
@@ -703,6 +705,13 @@ fn remove_codex_skill_symlink_only(path: &Path, guard: &SourceProtection) -> Res
             path.display()
         ),
     })
+}
+
+fn remove_codex_skill_symlink_only(path: &Path, guard: &SourceProtection) -> Result<()> {
+    if ensure_codex_skill_path_is_absent_or_symlink(path)? {
+        remove_entry_allow_external_symlink(path, guard)?;
+    }
+    Ok(())
 }
 
 fn config_toml_path(home: &Path) -> PathBuf {
@@ -1025,7 +1034,7 @@ fn remove_case_b_or_catalog_plugins(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cleanup_tack_case_b_entries(
+fn cleanup_shadowing_case_b_entries(
     ctx: &mut AdapterContext<'_>,
     target_id: &str,
     home: &Path,
@@ -1042,12 +1051,9 @@ fn cleanup_tack_case_b_entries(
         for (selector, _) in plugins_tbl.iter() {
             if let Some((p_name, mp_name)) = split_optional_selector(selector)
                 && p_name == native_name
-                && (mp_name == own_tack_mp
-                    || (mp_name.starts_with(TACK_MP_PREFIX)
-                        && ctx
-                            .state
-                            .marketplace(target_id, mp_name)
-                            .is_some_and(|m| m.owned_by_tack)))
+                && validate_identifier(mp_name, "codex marketplace id").is_ok()
+                && !IGNORED_MARKETPLACES.contains(&mp_name)
+                && mp_name != REMOTE_CURATED_MARKETPLACE
             {
                 candidates.push((p_name.to_string(), mp_name.to_string()));
             }
@@ -1069,11 +1075,14 @@ fn cleanup_tack_case_b_entries(
 
     let targets: Vec<CodexRemovalTarget> = candidates
         .into_iter()
-        .map(|(p_name, mp_name)| CodexRemovalTarget {
-            selector: format!("{p_name}@{mp_name}"),
-            plugin_name: p_name,
-            marketplace: Some(mp_name),
-            allow_unstated_tack_mp: true,
+        .map(|(p_name, mp_name)| {
+            let allow_unstated_tack_mp = mp_name == own_tack_mp;
+            CodexRemovalTarget {
+                selector: format!("{p_name}@{mp_name}"),
+                plugin_name: p_name,
+                marketplace: Some(mp_name),
+                allow_unstated_tack_mp,
+            }
         })
         .collect();
 

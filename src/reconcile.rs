@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::agy::AgyAdapter;
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::codex::CodexAdapter;
+use crate::adapters::evener::EvenerAdapter;
 use crate::adapters::kimi::KimiAdapter;
 use crate::adapters::qwen::QwenAdapter;
 use crate::adapters::{
@@ -44,6 +45,11 @@ role = "primary"
 [targets.codex]
 kind = "codex"
 home = "~/.codex"
+role = "primary"
+
+[targets.evener]
+kind = "evener"
+home = "~/.config/evener"
 role = "primary"
 
 [targets.kimi]
@@ -290,7 +296,7 @@ impl Default for AdapterRegistry {
 }
 
 impl AdapterRegistry {
-    /// Build a registry containing all five production harness adapters.
+    /// Build a registry containing all six production harness adapters.
     pub fn new() -> Self {
         Self::with_kimi_adapter(KimiAdapter::new())
     }
@@ -307,6 +313,7 @@ impl AdapterRegistry {
         reg.register(Box::new(AgyAdapter));
         reg.register(Box::new(ClaudeAdapter));
         reg.register(Box::new(CodexAdapter));
+        reg.register(Box::new(EvenerAdapter));
         reg.register(Box::new(kimi));
         reg.register(Box::new(QwenAdapter));
         reg
@@ -943,9 +950,10 @@ pub fn reconcile_sync(
 
     // Clean up any verified-resolved stale PendingOps on healthy targets.
     if !options.dry_run && !working_state.pending_ops().is_empty() {
-        let mut stale_to_clear = Vec::new();
+        let mut stale_to_clear: BTreeSet<(String, String)> = BTreeSet::new();
         for op in working_state.pending_ops() {
             if failed_targets.contains(&op.target_id)
+                || uninitialized_targets.contains(&op.target_id)
                 || failed_ops.contains(&(op.target_id.clone(), op.plugin_key.clone()))
             {
                 continue;
@@ -954,29 +962,46 @@ pub fn reconcile_sync(
             {
                 continue;
             }
+            if !options.filter_plugins.is_empty()
+                && !options.filter_plugins.contains(&op.plugin_key)
+            {
+                continue;
+            }
+            if plugin_root_unreadable.contains(&op.plugin_key)
+                || pending_clone_urls.contains_key(&op.plugin_key)
+            {
+                continue;
+            }
             let rec = working_state.record(&op.target_id, &op.plugin_key);
-            let in_config = working_config.parsed().plugins.contains_key(&op.plugin_key);
-            let resolved = if !in_config {
-                rec.is_none()
-            } else if !working_config
-                .parsed()
-                .target_accepts_plugin(&op.target_id, &op.plugin_key)
-            {
-                rec.is_none_or(|r| !r.owned_by_tack)
-            } else if let Some(r) = rec
-                && r.disposition == Disposition::SuspendedUnsupported
-                && let Some(target_cfg) = working_config.parsed().targets.get(&op.target_id)
-            {
-                !is_natively_supported(
-                    &working_config.parsed().plugins[&op.plugin_key],
-                    detected_plugins.get(&op.plugin_key),
-                    target_cfg.kind,
-                )
-            } else {
-                false
+            let cfg = working_config.parsed();
+            let resolved = match (
+                cfg.targets.get(&op.target_id),
+                cfg.plugins.get(&op.plugin_key),
+            ) {
+                (None, _) | (_, None) => rec.is_none(),
+                (Some(target_cfg), Some(spec)) => {
+                    if !cfg.target_accepts_plugin(&op.target_id, &op.plugin_key) {
+                        rec.is_none_or(|r| !r.owned_by_tack)
+                    } else if !is_natively_supported(
+                        spec,
+                        detected_plugins.get(&op.plugin_key),
+                        target_cfg.kind,
+                    ) {
+                        rec.is_none_or(|r| {
+                            !r.owned_by_tack
+                                || matches!(
+                                    r.disposition,
+                                    Disposition::SuspendedUnsupported
+                                        | Disposition::RetainedUnmanaged
+                                )
+                        })
+                    } else {
+                        false
+                    }
+                }
             };
             if resolved {
-                stale_to_clear.push((op.target_id.clone(), op.plugin_key.clone()));
+                stale_to_clear.insert((op.target_id.clone(), op.plugin_key.clone()));
             }
         }
         for (tid, pkey) in stale_to_clear {

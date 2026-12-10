@@ -36,7 +36,7 @@ const BACKUP_RETENTION_LIMIT: usize = 20;
 #[command(
     name = "tack",
     version,
-    about = "Keep coding-agent plugins wired live and synchronized across agy, claude, codex, kimi, and qwen"
+    about = "Keep coding-agent plugins wired live and synchronized across agy, claude, codex, evener, kimi, and qwen"
 )]
 pub struct Cli {
     /// Override path to tack.toml (defaults to ~/.config/tack/tack.toml)
@@ -169,6 +169,10 @@ pub struct AddArgs {
     /// Antigravity catalog selector (<plugin>@<marketplace>)
     #[arg(long, value_name = "SELECTOR", requires = "catalog")]
     pub agy: Option<String>,
+
+    /// Evener catalog selector (<plugin>@<marketplace>)
+    #[arg(long, value_name = "SELECTOR", requires = "catalog")]
+    pub evener: Option<String>,
 
     /// Kimi catalog selector or URL
     #[arg(long, value_name = "URL_OR_ID", requires = "catalog")]
@@ -636,6 +640,7 @@ fn build_catalog_add_spec(
         (TargetKind::Claude, &args.claude),
         (TargetKind::Codex, &args.codex),
         (TargetKind::Agy, &args.agy),
+        (TargetKind::Evener, &args.evener),
         (TargetKind::Kimi, &args.kimi),
         (TargetKind::Qwen, &args.qwen),
     ];
@@ -657,7 +662,7 @@ fn build_catalog_add_spec(
         return Err(TackError::Config {
             path: None,
             message: format!(
-                "specify at least one harness selector (--claude, --codex, --agy, --kimi, --qwen) for catalog plugin `{catalog_id}`"
+                "specify at least one harness selector (--claude, --codex, --agy, --evener, --kimi, --qwen) for catalog plugin `{catalog_id}`"
             ),
         });
     }
@@ -1457,7 +1462,7 @@ fn cmd_doctor(user_home: &Path, paths: &TackPaths, args: DoctorArgs) -> Result<E
     let mut has_errors = false;
 
     // 1. Check CLI binaries on PATH.
-    for tool in ["git", "claude", "codex", "qwen", "agy"] {
+    for tool in ["git", "claude", "codex", "evener", "qwen", "agy"] {
         match find_executable_in_path(tool) {
             Some(path) => println!("[ok] binary `{tool}`: {}", path.display()),
             None => println!("[warn] binary `{tool}` not found in PATH"),
@@ -2659,6 +2664,7 @@ mod tests {
             claude: None,
             codex: None,
             agy: None,
+            evener: None,
             kimi: None,
             qwen: None,
             disabled: false,

@@ -42,6 +42,7 @@ During `tack init` and `tack sync`, `tack` classifies every plugin on a primary 
 | Antigravity (`agy`) | `agy` | `~/.gemini` | Expanded absolute path in `config/plugins.json` + `config/config.json` |
 | Claude Code (`claude`) | `claude` | `~/.claude` | Direct live directory marketplace, or content-hashed local staging (`tack-<id>`) when `marketplace.json` is absent or collides |
 | Codex CLI (`codex`) | `codex` | `~/.codex` | Live `<home>/skills/<native_name>` symlink for skills-only plugins; content-hashed `tack-<id>` staged marketplace + hook-trust check for hooks/MCP/apps |
+| Evener (`evener`) | `evener` | `~/.config/evener` | Live in-place directory wiring under `plugins/.lock` (direct directory marketplace, or 1-file `tack-<id>` wrapper when `marketplace.json` is absent or collides) |
 | Kimi Code (`kimi`) | `kimi` | `~/.kimi-code` | In-place patch of `plugins/installed.json` (`local-path`) preserving MCP capabilities; defers `managed/` pruning while Kimi runs |
 | Qwen Code (`qwen`) | `qwen` | `~/.qwen` | Permanent `qwen-sources/<id>` staging + live runtime symlinks + real `workflows/`; preserves `extension-store/state.json` activation policies |
 
@@ -80,7 +81,7 @@ tack sync
 - `tack status [--json] [--plugin <id>] [--target <id>]` — Show the verification matrix across configured targets (`live`, `staged-current`, `catalog`, `cache-stale`, `hook-approval-needed`, `snapshot-drift`, `disabled`, `missing`, `unsupported`, `excluded`).
 - `tack sync [--dry-run] [--non-interactive] [--restore-missing] [--plugin <id>] [--target <id>]` — Reconcile `tack.toml`, `state.json`, and native harness configs using 3-way reconciliation: adopts new primary installs, resolves single-target removals/disables, and converges targets.
 - `tack add <path-or-git-url> [--name <id>] [--ref <rev>] [--subpath <rel>] [--disabled] [--no-sync]` — Register a local checkout or remote git repository and sync it.
-- `tack add --catalog <id> [--claude <sel>] [--codex <sel>] [--agy <sel>] [--kimi <sel>] [--qwen <sel>]` — Map vendor-official catalog equivalents under one plugin ID.
+- `tack add --catalog <id> [--claude <sel>] [--codex <sel>] [--agy <sel>] [--evener <sel>] [--kimi <sel>] [--qwen <sel>]` — Map vendor-official catalog equivalents under one plugin ID.
 - `tack rm <id> [--keep-on <target>...]` — Unwire a plugin from tack-managed targets and remove it from `tack.toml`; `--keep-on` leaves specified targets intact and records them `retained_unmanaged` so future syncs do not re-adopt them.
 - `tack update [<id>...]` — Fetch and fast-forward tack-managed git worktrees (respecting pinned tags and commit SHAs) and refresh staged targets.
 - `tack doctor [--prune]` — Check config/state health, incomplete operations, broken symlinks, orphaned Kimi snapshots, unreferenced git worktrees, and backup retention; `--prune` cleans safe stale artifacts.
@@ -115,6 +116,11 @@ kind = "codex"
 home = "~/.codex"
 role = "primary"
 
+[targets.evener]
+kind = "evener"
+home = "~/.config/evener"
+role = "primary"
+
 [targets.kimi]
 kind = "kimi"
 home = "~/.kimi-code"
@@ -146,6 +152,7 @@ enabled = true
 agy = "linear@antigravity-plugins-partners"
 claude = "linear@claude-plugins-official"
 codex = "linear@openai-curated"
+evener = "linear@claude-plugins-official"
 ```
 
 ## Safety Guarantees
