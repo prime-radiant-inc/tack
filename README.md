@@ -2,6 +2,39 @@
 
 `tack` keeps coding-agent plugins wired live and synchronized across multiple AI CLI harnesses from a single `tack.toml` file.
 
+## Why
+
+Switching between coding-agent harnesses splits your plugins across incompatible stores. Each CLI keeps its own manifest format, cache directory, and enabled state. Install a plugin in one harness and the others fall behind; edit a local checkout and cached copies go stale; install a first-party integration like GitHub or Linear and each vendor publishes it under a different marketplace name.
+
+`tack` manages them from one `~/.config/tack/tack.toml`. It wires source plugins live wherever a harness accepts paths or symlinks; where a harness requires isolation, it stages content-hashed copies. Using 3-way reconciliation across `tack.toml`, `state.json`, and live harness configs, it adopts new primary installs and flags single-harness removals or disables before propagating changes.
+
+## How It Resolves Plugins
+
+During `tack init` and `tack sync`, `tack` classifies every plugin on a primary harness and resolves it into one canonical entry:
+
+- **Official vendor catalogs (such as `github`, `linear`, and `slack`):** Each vendor ships the same integration under its own marketplace ID—for example, `github@claude-plugins-official` in Claude Code and `github@openai-curated` in Codex, or `linear@antigravity-plugins-partners`, `linear@claude-plugins-official`, and `linear@openai-curated`. When `tack` finds an install from a recognized official catalog (`claude-plugins-official`, `openai-curated`, `antigravity-plugins-official`, or `antigravity-plugins-partners`), it checks a curated equivalence table (`github`, `linear`, `slack`). It merges any counterparts already installed under one `[plugins.<id>]` entry and proposes the matching official selectors for your other configured harnesses:
+
+  ```toml
+  [plugins.github]
+  kind = "catalog"
+  enabled = true
+
+  [plugins.github.catalog]
+  claude = "github@claude-plugins-official"
+  codex = "github@openai-curated"
+  ```
+
+  Interactive runs ask you to confirm before adding new cross-vendor mappings. Under `--non-interactive`, `tack` records only the installed selectors and warns about unconfirmed equivalents. For catalog plugins outside the curated table (such as `rust-analyzer-lsp` or `codex-security`), `tack` adopts the installed selector and lets you add other harness equivalents with `tack add --catalog` or directly in `tack.toml`.
+
+- **Local checkouts and third-party git marketplaces:** When a harness holds a cached copy from a third-party git marketplace, `tack` reads the marketplace metadata for the upstream git URL and optional subpath, then searches `local_search_roots` in strict order:
+  1. A local directory already wired live on another primary target.
+  2. A local git checkout whose normalized `origin` remote (`https`, `ssh`, or `owner/repo`) and subpath match, breaking ties in favor of a single non-worktree checkout matching the repository name.
+  3. A manifest-name scan—auto-binding when no remote URL is present, and prompting before binding across remotes.
+
+  If resolution is ambiguous, `tack` prompts you to pick a checkout (or use the remote URL) instead of guessing. When a unique checkout binds, `tack` wires it live; otherwise it clones the repository into a managed bare repo and per-ref worktree under `~/.local/share/tack/`.
+
+- **Harness-local plugins:** Built-ins, remote-only app entries (such as `openai-curated-remote`), and snapshots with no external source stay `retained_unmanaged`; `tack` leaves them untouched.
+
 ## Supported Harnesses
 
 | Harness | Target `kind` | Default home | Source wiring |
