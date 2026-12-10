@@ -1408,7 +1408,7 @@ fn cmd_rm(user_home: &Path, paths: &TackPaths, args: RmArgs) -> Result<ExitCode>
 
         let unwire_res = adapter.unwire(&mut adapter_ctx, &target_id, &home, &args.tack_id, &rec);
         for notice in state.take_notices() {
-            eprintln!("warning: {notice}");
+            println!("note: {notice}");
         }
         match unwire_res {
             Ok(()) => {
@@ -1844,9 +1844,7 @@ fn cmd_doctor(user_home: &Path, paths: &TackPaths, args: DoctorArgs) -> Result<E
         match collect_status(&ctx, cfg, state, &[], &[]) {
             Ok(matrix) => {
                 for warn in &matrix.warnings {
-                    if !warn.contains("requires hook approval") {
-                        println!("[warn] {warn}");
-                    }
+                    println!("[warn] {warn}");
                 }
                 for row in &matrix.rows {
                     for (target_id, cell) in &row.cells {
@@ -1867,7 +1865,7 @@ fn cmd_doctor(user_home: &Path, paths: &TackPaths, args: DoctorArgs) -> Result<E
                             }
                             CellStatus::HookApprovalNeeded => {
                                 println!(
-                                    "[warn] hook approval needed for `{}` on `{target_id}`",
+                                    "[info] {target_id}: approve hooks for `{}` in Codex TUI",
                                     row.tack_id
                                 );
                             }
@@ -2153,6 +2151,15 @@ fn print_status_matrix(
         }
     }
 
+    if !matrix.notices.is_empty() {
+        let stdout_color = no_color_absent() && std::io::stdout().is_terminal();
+        let heading = style_token("ℹ Notes:", "\x1b[36m", stdout_color);
+        println!("\n{heading}");
+        for note in &matrix.notices {
+            println!("  • {note}");
+        }
+    }
+
     for warn in &matrix.warnings {
         eprintln!("warning: {warn}");
     }
@@ -2305,6 +2312,14 @@ fn render_sync_report_streams(
                 style_token("·", "\x1b[2m", stdout_color)
             };
             let _ = writeln!(out, "  {sym} {}", action.description);
+        }
+    }
+
+    if !report.notices.is_empty() {
+        let heading = style_token("ℹ Notes:", "\x1b[36m", stdout_color);
+        let _ = writeln!(out, "\n{heading}");
+        for note in &report.notices {
+            let _ = writeln!(out, "  • {note}");
         }
     }
 
@@ -3199,8 +3214,9 @@ mod tests {
     }
 
     #[test]
-    fn render_sync_report_prints_up_to_date_even_with_warnings_and_respects_color() {
-        let report = SyncReport {
+    fn render_sync_report_prints_up_to_date_with_notices_and_warnings_separately() {
+        // 1. Up-to-date with notices only: stdout shows up-to-date + `Notes:`, stderr stays empty.
+        let notice_only = SyncReport {
             dry_run: false,
             proposed_toml: None,
             config_saved: false,
@@ -3209,12 +3225,11 @@ mod tests {
             actions: Vec::new(),
             target_errors: BTreeMap::new(),
             plugin_errors: BTreeMap::new(),
-            warnings: vec![
-                "target `codex` plugin `demo` requires hook approval in Codex TUI".to_string(),
-            ],
+            notices: vec!["codex: approve hooks for `demo` in Codex TUI".to_string()],
+            warnings: Vec::new(),
         };
 
-        let (stdout_plain, stderr_plain) = render_sync_report("sync", &report, false);
+        let (stdout_plain, stderr_plain) = render_sync_report("sync", &notice_only, false);
         assert!(
             stdout_plain.contains("everything up to date"),
             "stdout_plain={stdout_plain:?}"
@@ -3224,40 +3239,49 @@ mod tests {
             "stdout_plain={stdout_plain:?}"
         );
         assert!(
+            stdout_plain.contains("ℹ Notes:")
+                && stdout_plain.contains("codex: approve hooks for `demo` in Codex TUI"),
+            "stdout_plain={stdout_plain:?}"
+        );
+        assert!(
             !stdout_plain.contains("\x1b["),
             "plain stdout must not contain ANSI escapes: {stdout_plain:?}"
         );
         assert!(
-            stderr_plain.contains("Warnings:"),
-            "stderr_plain={stderr_plain:?}"
-        );
-        assert!(
-            stderr_plain
-                .contains("target `codex` plugin `demo` requires hook approval in Codex TUI"),
-            "stderr_plain={stderr_plain:?}"
-        );
-        assert!(
-            !stderr_plain.contains("\x1b["),
-            "plain stderr must not contain ANSI escapes: {stderr_plain:?}"
+            stderr_plain.is_empty(),
+            "notices-only report must not write to stderr: {stderr_plain:?}"
         );
 
-        let (stdout_color, stderr_color) = render_sync_report("sync", &report, true);
+        let (stdout_color, stderr_color) = render_sync_report("sync", &notice_only, true);
         assert!(
-            stdout_color.contains("\x1b["),
-            "colored stdout must contain ANSI escapes: {stdout_color:?}"
+            stdout_color.contains("\x1b[36mℹ Notes:\x1b[0m"),
+            "colored stdout must style Notes heading in cyan: {stdout_color:?}"
         );
+        assert!(stderr_color.is_empty(), "{stderr_color:?}");
+
+        // 2. Up-to-date with a real warning: stdout still shows up-to-date; stderr shows `Warnings:`.
+        let with_warning = SyncReport {
+            plugin_count: 15,
+            target_count: 8,
+            notices: vec!["codex: approve hooks for `demo` in Codex TUI".to_string()],
+            warnings: vec!["skipped corrupt target `broken`".to_string()],
+            ..Default::default()
+        };
+        let (out_plain, err_plain) = render_sync_report("sync", &with_warning, false);
+        assert!(out_plain.contains("everything up to date"), "{out_plain:?}");
+        assert!(out_plain.contains("ℹ Notes:"), "{out_plain:?}");
         assert!(
-            stdout_color.contains("everything up to date"),
-            "stdout_color={stdout_color:?}"
+            err_plain.contains("Warnings:")
+                && err_plain.contains("skipped corrupt target `broken`"),
+            "{err_plain:?}"
         );
+        assert!(!err_plain.contains("\x1b["), "{err_plain:?}");
+
+        let (out_color, err_color) = render_sync_report("sync", &with_warning, true);
+        assert!(out_color.contains("\x1b["), "{out_color:?}");
         assert!(
-            stderr_color.contains("\x1b["),
-            "colored stderr must contain ANSI escapes: {stderr_color:?}"
-        );
-        assert!(
-            stderr_color
-                .contains("target `codex` plugin `demo` requires hook approval in Codex TUI"),
-            "stderr_color={stderr_color:?}"
+            err_color.contains("\x1b[33m⚠ Warnings:\x1b[0m"),
+            "colored stderr must style Warnings heading in yellow: {err_color:?}"
         );
     }
 

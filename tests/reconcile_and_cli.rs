@@ -5182,12 +5182,17 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
             "expected up-to-date summary with counts ({extra_env:?}), got stdout={stdout:?}"
         );
         assert!(
+            stdout.contains("ℹ Notes:")
+                && stdout.contains("codex: approve hooks for `hookplug` in Codex TUI"),
+            "expected grouped hook approval note on stdout ({extra_env:?}), got stdout={stdout:?}"
+        );
+        assert!(
             !stdout.contains("\x1b[") && !stdout.contains('\r'),
             "piped stdout must contain zero ANSI/CR noise ({extra_env:?}): {stdout:?}"
         );
         assert!(
-            stderr.contains("Warnings:") && stderr.contains("requires hook approval in Codex TUI"),
-            "expected grouped hook warning on stderr ({extra_env:?}), got stderr={stderr:?}"
+            !stderr.contains("Warnings:") && !stderr.contains("approve hooks"),
+            "hook approval follow-up should not appear as a warning on stderr ({extra_env:?}), got stderr={stderr:?}"
         );
         assert!(
             !stderr.contains("\x1b[") && !stderr.contains('\r'),
@@ -5204,6 +5209,22 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
     let parsed: Value = serde_json::from_slice(&status_json_out.stdout)
         .expect("status --json must emit valid JSON");
     assert_eq!(parsed["rows"][0]["tack_id"], "hookplug");
+    assert!(
+        parsed["notices"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|n| n
+                .as_str()
+                .is_some_and(|s| s.contains("codex: approve hooks for `hookplug` in Codex TUI")))),
+        "expected hook approval in status --json notices: {parsed}"
+    );
+    assert!(
+        parsed["warnings"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|w| !w
+                .as_str()
+                .is_some_and(|s| s.contains("approve hooks") || s.contains("hook approval")))),
+        "hook approval must not appear in status --json warnings: {parsed}"
+    );
     let status_stderr = String::from_utf8_lossy(&status_json_out.stderr);
     assert!(
         !status_stderr.contains("\x1b[") && !status_stderr.contains('\r'),
@@ -5215,6 +5236,11 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
     let plain_stdout = String::from_utf8_lossy(&status_plain_out.stdout);
     let plain_stderr = String::from_utf8_lossy(&status_plain_out.stderr);
     assert!(
+        plain_stdout.contains("ℹ Notes:")
+            && plain_stdout.contains("codex: approve hooks for `hookplug` in Codex TUI"),
+        "expected hook approval under Notes in plain status stdout: {plain_stdout:?}"
+    );
+    assert!(
         !plain_stdout.contains("\x1b[") && !plain_stdout.contains('\r'),
         "piped status stdout must contain zero ANSI/CR noise: {plain_stdout:?}"
     );
@@ -5223,7 +5249,19 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
         "piped status stderr must contain zero ANSI/CR noise: {plain_stderr:?}"
     );
 
-    // Seed non-empty Claude plugin data directory so `tack rm` drains adapter notice to stderr.
+    let doctor_out = h.run(&["doctor"]);
+    assert!(doctor_out.status.success());
+    let doctor_stdout = String::from_utf8_lossy(&doctor_out.stdout);
+    assert!(
+        doctor_stdout.contains("[info] codex: approve hooks for `hookplug` in Codex TUI"),
+        "expected [info] hook approval note in doctor output: {doctor_stdout:?}"
+    );
+    assert!(
+        !doctor_stdout.contains("[warn] hook approval needed"),
+        "doctor should report hook approval as [info], not [warn]: {doctor_stdout:?}"
+    );
+
+    // Seed non-empty Claude plugin data directory so `tack rm` drains adapter notice cleanly to stdout.
     h.env.write_file(
         h.env
             .claude_home()
@@ -5236,14 +5274,16 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
         "tack rm failed: {}",
         String::from_utf8_lossy(&rm_out.stderr)
     );
+    let rm_stdout = String::from_utf8_lossy(&rm_out.stdout);
     let rm_stderr = String::from_utf8_lossy(&rm_out.stderr);
     assert!(
-        rm_stderr.contains("warning: preserving non-empty Claude plugin data directory"),
-        "expected cmd_rm to drain adapter notice to stderr, got: {rm_stderr:?}"
+        rm_stdout.contains("note: preserving non-empty Claude plugin data directory"),
+        "expected cmd_rm to print adapter notice as note on stdout, got stdout={rm_stdout:?} stderr={rm_stderr:?}"
     );
     assert!(
-        !rm_stderr.contains("tack: notice:"),
-        "expected notice without redundant prefix: {rm_stderr:?}"
+        !rm_stderr.contains("warning: preserving non-empty")
+            && !rm_stdout.contains("tack: notice:"),
+        "expected clean note without warning/tack prefix: stdout={rm_stdout:?} stderr={rm_stderr:?}"
     );
 }
 
@@ -5287,14 +5327,19 @@ enabled = true
     assert!(!wire_report.has_errors(), "{wire_report:?}");
     assert!(
         wire_report
-            .warnings
+            .notices
             .iter()
-            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
-        "expected Kimi running-process notice in report.warnings, got: {:?}",
+            .any(|n| n.contains("Kimi Code is running for") && !n.starts_with("tack: notice:")),
+        "expected Kimi running-process notice in report.notices, got: {:?}",
+        wire_report.notices
+    );
+    assert!(
+        wire_report.warnings.is_empty(),
+        "expected Kimi notice not to populate report.warnings: {:?}",
         wire_report.warnings
     );
 
-    // Disable devkit -> set_enabled while Kimi is running also emits notice into report.warnings.
+    // Disable devkit -> set_enabled while Kimi is running also emits notice into report.notices.
     let mut doc = ConfigDoc::load(&env.paths.config_path).unwrap();
     doc.set_plugin_enabled("devkit", false).unwrap();
     let mut backups = env.backup_session();
@@ -5313,10 +5358,15 @@ enabled = true
     assert!(!disable_report.has_errors(), "{disable_report:?}");
     assert!(
         disable_report
-            .warnings
+            .notices
             .iter()
-            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
-        "expected Kimi running-process notice on disable, got: {:?}",
+            .any(|n| n.contains("Kimi Code is running for") && !n.starts_with("tack: notice:")),
+        "expected Kimi running-process notice on disable in report.notices, got: {:?}",
+        disable_report.notices
+    );
+    assert!(
+        disable_report.warnings.is_empty(),
+        "expected disable notices not to populate report.warnings: {:?}",
         disable_report.warnings
     );
 
@@ -5366,17 +5416,22 @@ enabled = true
     );
     assert!(
         unwire_report
-            .warnings
+            .notices
             .iter()
-            .any(|w| w.contains("Kimi Code is running for") && !w.starts_with("tack: notice:")),
-        "expected Kimi running-process notice on unwire, got: {:?}",
-        unwire_report.warnings
+            .any(|n| n.contains("Kimi Code is running for") && !n.starts_with("tack: notice:")),
+        "expected Kimi running-process notice on unwire in report.notices, got: {:?}",
+        unwire_report.notices
     );
     assert!(
-        unwire_report.warnings.iter().any(|w| w
+        unwire_report.notices.iter().any(|n| n
             .contains("preserving non-empty Claude plugin data directory")
-            && !w.starts_with("tack: notice:")),
-        "expected Claude notice emitted before Err to survive in report.warnings, got: {:?}",
+            && !n.starts_with("tack: notice:")),
+        "expected Claude notice emitted before Err to survive in report.notices, got: {:?}",
+        unwire_report.notices
+    );
+    assert!(
+        unwire_report.warnings.is_empty(),
+        "expected adapter notices not to populate report.warnings: {:?}",
         unwire_report.warnings
     );
 

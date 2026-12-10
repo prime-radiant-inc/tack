@@ -236,6 +236,8 @@ pub struct StatusRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusMatrix {
     pub rows: Vec<StatusRow>,
+    #[serde(default)]
+    pub notices: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -291,6 +293,8 @@ pub struct SyncReport {
     pub actions: Vec<SyncAction>,
     pub target_errors: BTreeMap<String, String>,
     pub plugin_errors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub notices: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -601,8 +605,8 @@ pub fn collect_status_with_progress(
             ) {
                 Ok(ts) => {
                     if ts == TargetStatus::HookApprovalNeeded {
-                        matrix.warnings.push(format!(
-                            "target `{target_id}` plugin `{tack_id}` requires hook approval in Codex TUI"
+                        matrix.notices.push(format!(
+                            "{target_id}: approve hooks for `{tack_id}` in Codex TUI"
                         ));
                     }
                     cells.insert(target_id.clone(), CellStatus::from(ts));
@@ -2226,7 +2230,7 @@ fn run_phase4_transitions_and_conflicts(
             };
             progress.update(&format!("Unwiring {tack_id} from {target_id}..."));
             let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, &rec);
-            report.warnings.extend(working_state.take_notices());
+            report.notices.extend(working_state.take_notices());
             match res {
                 Ok(()) => {
                     working_state.checkpoint_record(
@@ -2741,8 +2745,8 @@ fn run_phase5_convergence(
             };
 
             if status == TargetStatus::HookApprovalNeeded {
-                report.warnings.push(format!(
-                    "target `{target_id}` plugin `{tack_id}` requires hook approval in Codex TUI"
+                report.notices.push(format!(
+                    "{target_id}: approve hooks for `{tack_id}` in Codex TUI"
                 ));
             }
 
@@ -3098,7 +3102,7 @@ fn execute_wire_step(
             )
         }
     };
-    report.warnings.extend(working_state.take_notices());
+    report.notices.extend(working_state.take_notices());
 
     match res {
         Ok(rec) => {
@@ -3191,7 +3195,7 @@ fn execute_set_enabled_step(
         prev_rec,
         enabled,
     );
-    report.warnings.extend(working_state.take_notices());
+    report.notices.extend(working_state.take_notices());
 
     match res {
         Ok(rec) => {
@@ -3276,7 +3280,7 @@ fn execute_unwire_step(
     };
 
     let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, rec);
-    report.warnings.extend(working_state.take_notices());
+    report.notices.extend(working_state.take_notices());
 
     match res {
         Ok(()) => {
