@@ -2022,34 +2022,31 @@ fn collect_active_worktrees(
                 }
             }
             TargetKind::Claude => {
-                let known_path = home.join("plugins/known_marketplaces.json");
-                match read_optional_json_object(&known_path) {
-                    Ok(Some(map)) => {
-                        for entry in map.values() {
-                            if let Some(loc) = entry.get("installLocation").and_then(Value::as_str)
-                                && let Some(wt_root) =
-                                    worktree_root_for_path(Path::new(loc), canon_worktrees)
-                            {
-                                active.insert(wt_root);
-                            }
-                            if let Some(path_str) = entry
-                                .get("source")
-                                .and_then(|s| s.get("path"))
-                                .and_then(Value::as_str)
-                                && let Some(wt_root) =
-                                    worktree_root_for_path(Path::new(path_str), canon_worktrees)
-                            {
-                                active.insert(wt_root);
-                            }
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        errors.push(format!(
-                            "target `{target_id}` Claude marketplace inspection failed: {err}"
-                        ));
-                    }
-                }
+                collect_known_marketplaces_worktrees(
+                    &home,
+                    target_id,
+                    "Claude",
+                    canon_worktrees,
+                    &mut active,
+                    &mut errors,
+                );
+            }
+            TargetKind::Evener => {
+                collect_evener_installed_worktrees(
+                    &home,
+                    target_id,
+                    canon_worktrees,
+                    &mut active,
+                    &mut errors,
+                );
+                collect_known_marketplaces_worktrees(
+                    &home,
+                    target_id,
+                    "Evener",
+                    canon_worktrees,
+                    &mut active,
+                    &mut errors,
+                );
             }
             TargetKind::Agy => {
                 if let Ok(Some(map)) = read_optional_json_object(&home.join("config/plugins.json"))
@@ -2101,6 +2098,85 @@ fn collect_active_worktrees(
     }
 
     (active, errors)
+}
+
+fn collect_known_marketplaces_worktrees(
+    home: &Path,
+    target_id: &str,
+    label: &str,
+    canon_worktrees: &Path,
+    active: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    let known_path = home.join("plugins/known_marketplaces.json");
+    match read_optional_json_object(&known_path) {
+        Ok(Some(map)) => {
+            for entry in map.values() {
+                if let Some(loc) = entry.get("installLocation").and_then(Value::as_str)
+                    && !loc.trim().is_empty()
+                    && let Some(wt_root) = worktree_root_for_path(Path::new(loc), canon_worktrees)
+                {
+                    active.insert(wt_root);
+                }
+                if let Some(path_str) = entry
+                    .get("source")
+                    .and_then(|s| s.get("path"))
+                    .and_then(Value::as_str)
+                    && !path_str.trim().is_empty()
+                    && let Some(wt_root) =
+                        worktree_root_for_path(Path::new(path_str), canon_worktrees)
+                {
+                    active.insert(wt_root);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            errors.push(format!(
+                "target `{target_id}` {label} marketplace inspection failed: {err}"
+            ));
+        }
+    }
+}
+
+fn collect_evener_installed_worktrees(
+    home: &Path,
+    target_id: &str,
+    canon_worktrees: &Path,
+    active: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    let installed_path = home.join("plugins/installed_plugins.json");
+    match read_optional_json_object(&installed_path) {
+        Ok(Some(map)) => {
+            if let Some(plugins_obj) = map.get("plugins").and_then(Value::as_object) {
+                for entries_val in plugins_obj.values() {
+                    let record_entry = |entry: &Value, active: &mut BTreeSet<PathBuf>| {
+                        if let Some(install_path) = entry.get("installPath").and_then(Value::as_str)
+                            && !install_path.trim().is_empty()
+                            && let Some(wt_root) =
+                                worktree_root_for_path(Path::new(install_path), canon_worktrees)
+                        {
+                            active.insert(wt_root);
+                        }
+                    };
+                    if let Some(entries) = entries_val.as_array() {
+                        for entry in entries {
+                            record_entry(entry, active);
+                        }
+                    } else if entries_val.is_object() {
+                        record_entry(entries_val, active);
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            errors.push(format!(
+                "target `{target_id}` Evener installed_plugins inspection failed: {err}"
+            ));
+        }
+    }
 }
 
 fn record_symlinks_under_worktrees(
@@ -2263,7 +2339,7 @@ fn find_broken_target_symlinks(kind: TargetKind, home: &Path) -> Vec<PathBuf> {
                 }
             }
         }
-        TargetKind::Agy | TargetKind::Claude | TargetKind::Kimi => {}
+        TargetKind::Agy | TargetKind::Claude | TargetKind::Evener | TargetKind::Kimi => {}
     }
     broken.sort();
     broken

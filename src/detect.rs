@@ -14,9 +14,12 @@ use crate::{Result, TackError};
 
 const EXCLUDE_TOKEN_CLAUDE_CODE: &str = "claude-code";
 const EXCLUDE_TOKEN_CODEX: &str = "codex";
+const EXCLUDE_TOKEN_EVENER: &str = "evener";
 const EXCLUDE_TOKEN_KIMI: &str = "kimi";
 const EXCLUDE_TOKEN_GEMINI: &str = "gemini";
 const EXCLUDE_TOKEN_AGENT_PLUGINS_1_0: &str = "agent-plugins-1.0";
+
+const EVENER_RESERVED_MARKETPLACE_NAMES: [&str; 2] = [".staging", ".old"];
 
 const GEMINI_TRANSLATED_FIELDS: [&str; 6] = [
     "name",
@@ -61,6 +64,22 @@ pub struct CodexSupport {
     pub mode: CodexMode,
 }
 
+/// Manifest flavor used for Evener (`claude` preferred; `codex` fallback only when `.claude-plugin/plugin.json` is absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvenerManifestFlavor {
+    Claude,
+    Codex,
+}
+
+/// Detected Evener (`evener`) native manifest capabilities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvenerSupport {
+    pub native_name: String,
+    pub version: Option<String>,
+    pub flavor: EvenerManifestFlavor,
+    pub local_marketplace_name: Option<String>,
+}
+
 /// Detected Kimi Code (`kimi`) native manifest capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KimiSupport {
@@ -85,6 +104,7 @@ pub struct DetectedPlugin {
     pub agy: Option<AgySupport>,
     pub claude: Option<ClaudeSupport>,
     pub codex: Option<CodexSupport>,
+    pub evener: Option<EvenerSupport>,
     pub kimi: Option<KimiSupport>,
     pub qwen: Option<QwenSupport>,
     pub tree_digest: String,
@@ -97,6 +117,7 @@ impl DetectedPlugin {
             TargetKind::Agy => self.agy.is_some(),
             TargetKind::Claude => self.claude.is_some(),
             TargetKind::Codex => self.codex.is_some(),
+            TargetKind::Evener => self.evener.is_some(),
             TargetKind::Kimi => self.kimi.is_some(),
             TargetKind::Qwen => self.qwen.is_some(),
         }
@@ -108,6 +129,7 @@ impl DetectedPlugin {
             TargetKind::Agy => self.agy.as_ref().map(|a| a.manifest_name.as_str()),
             TargetKind::Claude => self.claude.as_ref().map(|c| c.native_name.as_str()),
             TargetKind::Codex => self.codex.as_ref().map(|c| c.native_name.as_str()),
+            TargetKind::Evener => self.evener.as_ref().map(|e| e.native_name.as_str()),
             TargetKind::Kimi => self.kimi.as_ref().map(|k| k.native_name.as_str()),
             TargetKind::Qwen => self.qwen.as_ref().map(|q| q.native_name.as_str()),
         }
@@ -142,6 +164,7 @@ pub fn detect_plugin(plugin_root: &Path) -> Result<DetectedPlugin> {
     let agy = detect_agy(&canon_root, &dir_basename, &excludes)?;
     let claude = detect_claude(&canon_root, &excludes)?;
     let codex = detect_codex(&canon_root, &excludes)?;
+    let evener = detect_evener(&canon_root, &excludes)?;
     let kimi = detect_kimi(&canon_root, &excludes)?;
     let qwen = detect_qwen(&canon_root, &excludes)?;
     let tree_digest = compute_tree_digest(&canon_root)?;
@@ -151,6 +174,7 @@ pub fn detect_plugin(plugin_root: &Path) -> Result<DetectedPlugin> {
         agy,
         claude,
         codex,
+        evener,
         kimi,
         qwen,
         tree_digest,
@@ -192,6 +216,9 @@ pub(crate) fn detect_manifest_names(plugin_root: &Path) -> Result<Vec<String>> {
     }
     if let Some(codex) = detect_codex(&canon_root, &excludes)? {
         names.push(codex.native_name);
+    }
+    if let Some(evener) = detect_evener(&canon_root, &excludes)? {
+        names.push(evener.native_name);
     }
     if let Some(kimi) = detect_kimi(&canon_root, &excludes)? {
         names.push(kimi.native_name);
@@ -314,7 +341,50 @@ fn detect_claude(canon_root: &Path, excludes: &HashSet<String>) -> Result<Option
     }))
 }
 
-fn read_local_claude_marketplace(canon_root: &Path, native_name: &str) -> Result<Option<String>> {
+/// Return `true` when `name` matches Evener's strict kebab-case identifier rule (`^[a-z0-9]+(-[a-z0-9]+)*$`).
+pub fn is_evener_kebab_case(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('-').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+}
+
+/// Validate that `name` is a safe, non-reserved Evener marketplace identifier without `@`.
+pub fn validate_evener_marketplace_name(name: &str, label: &str) -> Result<()> {
+    validate_identifier(name, label)?;
+    if name.trim().is_empty() {
+        return Err(TackError::InvalidIdentifier {
+            label: label.to_string(),
+            value: name.to_string(),
+            reason: "must not be whitespace-only".to_string(),
+        });
+    }
+    if name.contains('@') {
+        return Err(TackError::InvalidIdentifier {
+            label: label.to_string(),
+            value: name.to_string(),
+            reason: "must not contain '@'".to_string(),
+        });
+    }
+    if EVENER_RESERVED_MARKETPLACE_NAMES.contains(&name) {
+        return Err(TackError::InvalidIdentifier {
+            label: label.to_string(),
+            value: name.to_string(),
+            reason: format!("must not equal reserved name {name:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn read_local_marketplace_if(
+    canon_root: &Path,
+    native_name: &str,
+    validate_name: fn(&str) -> Result<bool>,
+    source_matches: fn(&Value) -> bool,
+) -> Result<Option<String>> {
     let mp_path = canon_root.join(".claude-plugin/marketplace.json");
     if !mp_path.is_file() {
         return Ok(None);
@@ -324,7 +394,9 @@ fn read_local_claude_marketplace(canon_root: &Path, native_name: &str) -> Result
     let Some(mp_name) = optional_nonempty_string(&mp_map, "name") else {
         return Ok(None);
     };
-    validate_identifier(&mp_name, "claude marketplace name")?;
+    if !validate_name(&mp_name)? {
+        return Ok(None);
+    }
 
     let has_local_entry = mp_map
         .get("plugins")
@@ -332,15 +404,32 @@ fn read_local_claude_marketplace(canon_root: &Path, native_name: &str) -> Result
         .is_some_and(|plugins| {
             plugins.iter().any(|entry| {
                 entry.get("name").and_then(Value::as_str) == Some(native_name)
-                    && entry.get("source").is_some_and(is_claude_local_root_source)
+                    && entry.get("source").is_some_and(source_matches)
             })
         });
 
-    if has_local_entry {
-        Ok(Some(mp_name))
-    } else {
-        Ok(None)
-    }
+    Ok(has_local_entry.then_some(mp_name))
+}
+
+fn read_local_claude_marketplace(canon_root: &Path, native_name: &str) -> Result<Option<String>> {
+    read_local_marketplace_if(
+        canon_root,
+        native_name,
+        |name| {
+            validate_identifier(name, "claude marketplace name")?;
+            Ok(true)
+        },
+        is_claude_local_root_source,
+    )
+}
+
+fn read_local_evener_marketplace(canon_root: &Path, native_name: &str) -> Result<Option<String>> {
+    read_local_marketplace_if(
+        canon_root,
+        native_name,
+        |name| Ok(validate_evener_marketplace_name(name, "evener marketplace name").is_ok()),
+        is_evener_local_root_source,
+    )
 }
 
 fn is_claude_local_root_source(val: &Value) -> bool {
@@ -355,6 +444,78 @@ fn is_claude_local_root_source(val: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_evener_local_root_source(val: &Value) -> bool {
+    match val {
+        Value::String(s) => matches!(s.trim(), "." | "./"),
+        Value::Object(obj) => {
+            obj.get("source").and_then(Value::as_str) == Some("directory")
+                && obj.get("rel").and_then(Value::as_bool) == Some(true)
+                && obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| matches!(p.trim(), "." | "./"))
+        }
+        _ => false,
+    }
+}
+
+fn detect_evener(canon_root: &Path, excludes: &HashSet<String>) -> Result<Option<EvenerSupport>> {
+    if excludes.contains(EXCLUDE_TOKEN_EVENER) {
+        return Ok(None);
+    }
+
+    let claude_path = canon_root.join(".claude-plugin/plugin.json");
+    let (manifest_path, flavor) = match std::fs::symlink_metadata(&claude_path) {
+        Ok(_) => {
+            if excludes.contains(EXCLUDE_TOKEN_CLAUDE_CODE) {
+                return Ok(None);
+            }
+            (claude_path, EvenerManifestFlavor::Claude)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if excludes.contains(EXCLUDE_TOKEN_CODEX) {
+                return Ok(None);
+            }
+            let codex_path = canon_root.join(".codex-plugin/plugin.json");
+            match std::fs::symlink_metadata(&codex_path) {
+                Ok(_) => (codex_path, EvenerManifestFlavor::Codex),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(TackError::IoAt {
+                        path: codex_path,
+                        source: err,
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            return Err(TackError::IoAt {
+                path: claude_path,
+                source: err,
+            });
+        }
+    };
+
+    let map = read_json_object(&manifest_path)?;
+    let Some(raw_name) = map.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if !is_evener_kebab_case(raw_name) {
+        return Ok(None);
+    }
+
+    let native_name = raw_name.to_string();
+    let version = optional_nonempty_string(&map, "version");
+    let local_marketplace_name = read_local_evener_marketplace(canon_root, &native_name)?;
+
+    Ok(Some(EvenerSupport {
+        native_name,
+        version,
+        flavor,
+        local_marketplace_name,
+    }))
 }
 
 fn detect_codex(canon_root: &Path, excludes: &HashSet<String>) -> Result<Option<CodexSupport>> {

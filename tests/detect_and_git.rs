@@ -2,7 +2,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use tack::config::TargetKind;
-use tack::detect::{CodexMode, compute_tree_digest, detect_plugin};
+use tack::detect::{
+    CodexMode, EvenerManifestFlavor, compute_tree_digest, detect_plugin, is_evener_kebab_case,
+    validate_evener_marketplace_name,
+};
 
 #[test]
 fn test_codex_classification_catches_omitted_hooks_fallback_and_apps() {
@@ -353,6 +356,7 @@ fn test_strict_native_manifests_never_synthesize_across_harnesses() {
         TargetKind::Agy,
         TargetKind::Claude,
         TargetKind::Codex,
+        TargetKind::Evener,
         TargetKind::Kimi,
         TargetKind::Qwen,
     ] {
@@ -1176,6 +1180,10 @@ fn test_catalog_official_ids_and_curated_equivalents() {
         linear.get(&TargetKind::Agy).copied(),
         Some("linear@antigravity-plugins-partners")
     );
+    assert_eq!(
+        linear.get(&TargetKind::Evener).copied(),
+        Some("linear@claude-plugins-official")
+    );
 
     let slack = curated_equivalents("slack").unwrap();
     assert_eq!(
@@ -1185,6 +1193,10 @@ fn test_catalog_official_ids_and_curated_equivalents() {
     assert_eq!(
         slack.get(&TargetKind::Codex).copied(),
         Some("slack@openai-curated")
+    );
+    assert_eq!(
+        slack.get(&TargetKind::Evener).copied(),
+        Some("slack@claude-plugins-official")
     );
     assert_eq!(slack.get(&TargetKind::Agy).copied(), None);
 
@@ -1197,12 +1209,21 @@ fn test_catalog_official_ids_and_curated_equivalents() {
         github.get(&TargetKind::Codex).copied(),
         Some("github@openai-curated")
     );
+    assert_eq!(
+        github.get(&TargetKind::Evener).copied(),
+        Some("github@claude-plugins-official")
+    );
     assert_eq!(github.get(&TargetKind::Agy).copied(), None);
 
     assert!(curated_equivalents("unknown-saas").is_none());
 
     // suggest_catalog_equivalents filters to configured_kinds and merges known_kind/known_selector
-    let configured = BTreeSet::from([TargetKind::Claude, TargetKind::Codex, TargetKind::Kimi]);
+    let configured = BTreeSet::from([
+        TargetKind::Claude,
+        TargetKind::Codex,
+        TargetKind::Evener,
+        TargetKind::Kimi,
+    ]);
     let suggested = suggest_catalog_equivalents(
         "linear",
         TargetKind::Codex,
@@ -1216,6 +1237,10 @@ fn test_catalog_official_ids_and_curated_equivalents() {
     assert_eq!(
         suggested.get(&TargetKind::Codex).map(String::as_str),
         Some("linear@openai-curated-remote")
+    );
+    assert_eq!(
+        suggested.get(&TargetKind::Evener).map(String::as_str),
+        Some("linear@claude-plugins-official")
     );
     assert!(!suggested.contains_key(&TargetKind::Agy));
     assert!(!suggested.contains_key(&TargetKind::Kimi));
@@ -1551,4 +1576,236 @@ fn test_resolve_local_checkout_matches_manifests_without_tree_hash_and_digest_sk
         before, after,
         ".claude/worktrees/ must be excluded from compute_tree_digest"
     );
+}
+
+#[test]
+fn test_detect_evener_manifests_fallback_kebab_excludes_and_marketplaces() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Both .claude-plugin/plugin.json and .codex-plugin/plugin.json -> Claude wins
+    let both = tmp.path().join("both-manifests");
+    std::fs::create_dir_all(both.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(both.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        both.join(".claude-plugin/plugin.json"),
+        r#"{"name":"my-tool","version":"1.2.3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        both.join(".codex-plugin/plugin.json"),
+        r#"{"name":"other-name","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    let d_both = detect_plugin(&both).unwrap();
+    assert!(d_both.supports(TargetKind::Evener));
+    assert_eq!(d_both.native_id(TargetKind::Evener), Some("my-tool"));
+    let ev_both = d_both.evener.as_ref().unwrap();
+    assert_eq!(ev_both.flavor, EvenerManifestFlavor::Claude);
+    assert_eq!(ev_both.native_name, "my-tool");
+    assert_eq!(ev_both.version.as_deref(), Some("1.2.3"));
+    assert_eq!(ev_both.local_marketplace_name, None);
+
+    // 2. Only .codex-plugin/plugin.json -> Codex fallback
+    let codex_only = tmp.path().join("codex-only");
+    std::fs::create_dir_all(codex_only.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        codex_only.join(".codex-plugin/plugin.json"),
+        r#"{"name":"codex-only"}"#,
+    )
+    .unwrap();
+    let d_codex = detect_plugin(&codex_only).unwrap();
+    assert!(d_codex.supports(TargetKind::Evener));
+    assert_eq!(d_codex.native_id(TargetKind::Evener), Some("codex-only"));
+    let ev_codex = d_codex.evener.as_ref().unwrap();
+    assert_eq!(ev_codex.flavor, EvenerManifestFlavor::Codex);
+    assert_eq!(ev_codex.native_name, "codex-only");
+    assert_eq!(ev_codex.version, None);
+
+    // 3. Malformed .claude-plugin/plugin.json beside valid .codex-plugin/plugin.json -> Err (no fallback)
+    let malformed = tmp.path().join("malformed-claude");
+    std::fs::create_dir_all(malformed.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(malformed.join(".codex-plugin")).unwrap();
+    std::fs::write(malformed.join(".claude-plugin/plugin.json"), "{not-json").unwrap();
+    std::fs::write(
+        malformed.join(".codex-plugin/plugin.json"),
+        r#"{"name":"valid-codex"}"#,
+    )
+    .unwrap();
+    assert!(detect_plugin(&malformed).is_err());
+
+    // 4. Non-kebab .claude-plugin/plugin.json beside valid kebab .codex-plugin/plugin.json
+    //    -> claude: Some(..), evener: None (no error on Claude and no fallback to Codex)
+    let underscore_claude = tmp.path().join("underscore-claude");
+    std::fs::create_dir_all(underscore_claude.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(underscore_claude.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        underscore_claude.join(".claude-plugin/plugin.json"),
+        r#"{"name":"my_underscore_tool","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        underscore_claude.join(".codex-plugin/plugin.json"),
+        r#"{"name":"my-kebab-tool"}"#,
+    )
+    .unwrap();
+    let d_under = detect_plugin(&underscore_claude).unwrap();
+    assert_eq!(
+        d_under.claude.as_ref().map(|c| c.native_name.as_str()),
+        Some("my_underscore_tool")
+    );
+    assert_eq!(
+        d_under.codex.as_ref().map(|c| c.native_name.as_str()),
+        Some("my-kebab-tool")
+    );
+    assert!(d_under.evener.is_none());
+    assert!(!d_under.supports(TargetKind::Evener));
+    assert_eq!(d_under.native_id(TargetKind::Evener), None);
+
+    // Also non-kebab codex-only yields codex: Some(..), evener: None
+    let underscore_codex = tmp.path().join("underscore-codex");
+    std::fs::create_dir_all(underscore_codex.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        underscore_codex.join(".codex-plugin/plugin.json"),
+        r#"{"name":"my_codex_tool"}"#,
+    )
+    .unwrap();
+    let d_under_codex = detect_plugin(&underscore_codex).unwrap();
+    assert!(d_under_codex.codex.is_some());
+    assert!(d_under_codex.evener.is_none());
+
+    // 5. everyharness.yaml excludes
+    let excl_evener = tmp.path().join("excl-evener");
+    std::fs::create_dir_all(excl_evener.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        excl_evener.join(".claude-plugin/plugin.json"),
+        r#"{"name":"my-tool"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        excl_evener.join("everyharness.yaml"),
+        "harnesses:\n  exclude:\n    - evener\n",
+    )
+    .unwrap();
+    let d_excl_evener = detect_plugin(&excl_evener).unwrap();
+    assert!(d_excl_evener.claude.is_some());
+    assert!(d_excl_evener.evener.is_none());
+
+    let excl_claude = tmp.path().join("excl-claude");
+    std::fs::create_dir_all(excl_claude.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(excl_claude.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        excl_claude.join(".claude-plugin/plugin.json"),
+        r#"{"name":"my-tool"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        excl_claude.join(".codex-plugin/plugin.json"),
+        r#"{"name":"my-tool"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        excl_claude.join("everyharness.yaml"),
+        "harnesses:\n  exclude:\n    - claude-code\n",
+    )
+    .unwrap();
+    let d_excl_claude = detect_plugin(&excl_claude).unwrap();
+    assert!(d_excl_claude.claude.is_none());
+    assert!(d_excl_claude.evener.is_none());
+
+    let excl_codex = tmp.path().join("excl-codex");
+    std::fs::create_dir_all(excl_codex.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        excl_codex.join(".codex-plugin/plugin.json"),
+        r#"{"name":"codex-only"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        excl_codex.join("everyharness.yaml"),
+        "harnesses:\n  exclude:\n    - codex\n",
+    )
+    .unwrap();
+    let d_excl_codex = detect_plugin(&excl_codex).unwrap();
+    assert!(d_excl_codex.codex.is_none());
+    assert!(d_excl_codex.evener.is_none());
+
+    // 6. .claude-plugin/marketplace.json local marketplace detection for Evener
+    for (idx, mp_name, source_json, expected_evener_mp) in [
+        (0, "my-mp", r#""./""#, Some("my-mp")),
+        (1, "my-mp", r#"".""#, Some("my-mp")),
+        (
+            2,
+            "my-mp",
+            r#"{"source":"directory","path":"./","rel":true}"#,
+            Some("my-mp"),
+        ),
+        (
+            3,
+            "my-mp",
+            r#"{"source":"directory","path":".","rel":true}"#,
+            Some("my-mp"),
+        ),
+        (4, ".staging", r#""./""#, None),
+        (5, ".old", r#""./""#, None),
+        (6, "bad@mp", r#""./""#, None),
+        (7, "my-mp", r#"{"source":"local","path":"./"}"#, None),
+        (8, "my-mp", r#"{"source":"directory","path":"./"}"#, None),
+    ] {
+        let dir = tmp.path().join(format!("evener-mp-{idx}"));
+        std::fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"my-tool"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".claude-plugin/marketplace.json"),
+            format!(
+                r#"{{"name":{mp_name:?},"plugins":[{{"name":"my-tool","source":{source_json}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let d = detect_plugin(&dir).unwrap();
+        if idx == 7 {
+            assert_eq!(
+                d.claude
+                    .as_ref()
+                    .and_then(|c| c.local_marketplace_name.as_deref()),
+                Some("my-mp")
+            );
+        }
+        assert_eq!(
+            d.evener
+                .as_ref()
+                .and_then(|e| e.local_marketplace_name.as_deref()),
+            expected_evener_mp,
+            "case {idx} failed (mp_name={mp_name}, source={source_json})"
+        );
+    }
+
+    // 7. is_evener_kebab_case
+    for valid in ["a", "superpowers", "my-plugin-2"] {
+        assert!(is_evener_kebab_case(valid), "expected valid: {valid:?}");
+    }
+    for invalid in [
+        "",
+        "My-Plugin",
+        "my_plugin",
+        "-lead",
+        "trail-",
+        "double--dash",
+    ] {
+        assert!(
+            !is_evener_kebab_case(invalid),
+            "expected invalid: {invalid:?}"
+        );
+    }
+
+    // 8. validate_evener_marketplace_name
+    assert!(validate_evener_marketplace_name("tack-superpowers", "evener marketplace").is_ok());
+    for bad_mp in [".staging", ".old", "foo@bar", "../x", "-flag", ""] {
+        assert!(
+            validate_evener_marketplace_name(bad_mp, "evener marketplace").is_err(),
+            "expected error for {bad_mp:?}"
+        );
+    }
 }

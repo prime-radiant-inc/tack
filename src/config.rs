@@ -23,6 +23,7 @@ pub enum TargetKind {
     Agy,
     Claude,
     Codex,
+    Evener,
     Kimi,
     Qwen,
 }
@@ -34,6 +35,7 @@ impl TargetKind {
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Evener => "evener",
             Self::Kimi => "kimi",
             Self::Qwen => "qwen",
         }
@@ -54,12 +56,13 @@ impl FromStr for TargetKind {
             "agy" => Ok(Self::Agy),
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
+            "evener" => Ok(Self::Evener),
             "kimi" => Ok(Self::Kimi),
             "qwen" => Ok(Self::Qwen),
             _ => Err(TackError::Config {
                 path: None,
                 message: format!(
-                    "unknown target kind {s:?} (expected one of: agy, claude, codex, kimi, qwen)"
+                    "unknown target kind {s:?} (expected one of: agy, claude, codex, evener, kimi, qwen)"
                 ),
             }),
         }

@@ -23,14 +23,17 @@ pub fn curated_equivalents(plugin_name: &str) -> Option<BTreeMap<TargetKind, &'s
                 (TargetKind::Claude, "linear@claude-plugins-official"),
                 (TargetKind::Codex, "linear@openai-curated"),
                 (TargetKind::Agy, "linear@antigravity-plugins-partners"),
+                (TargetKind::Evener, "linear@claude-plugins-official"),
             ],
             "slack" => &[
                 (TargetKind::Claude, "slack@claude-plugins-official"),
                 (TargetKind::Codex, "slack@openai-curated"),
+                (TargetKind::Evener, "slack@claude-plugins-official"),
             ],
             "github" => &[
                 (TargetKind::Claude, "github@claude-plugins-official"),
                 (TargetKind::Codex, "github@openai-curated"),
+                (TargetKind::Evener, "github@claude-plugins-official"),
             ],
             _ => return None,
         };

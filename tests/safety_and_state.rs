@@ -1501,3 +1501,80 @@ fn test_state_load_rejects_corrupt_wrong_version_and_mismatched_config_path() {
         assert!(raw.contains(expected), "missing {expected} in {raw}");
     }
 }
+
+#[test]
+fn test_evener_paths_and_target_kind_config() {
+    use std::collections::BTreeMap;
+    use tack::config::{ConfigDoc, PluginSpec, TargetKind, TargetRole};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let paths = TackPaths::resolve(&home, None, None).unwrap();
+    assert_eq!(
+        paths.evener_mp_dir,
+        home.join(".local/share/tack/evener-marketplaces")
+    );
+
+    assert_eq!("evener".parse::<TargetKind>().unwrap(), TargetKind::Evener);
+    assert_eq!(TargetKind::Evener.as_str(), "evener");
+    assert_eq!(TargetKind::Evener.to_string(), "evener");
+    let invalid_err = "unknown".parse::<TargetKind>().unwrap_err().to_string();
+    assert!(
+        invalid_err.contains("evener"),
+        "expected error listing evener, got: {invalid_err}"
+    );
+
+    let raw = r#"
+version = 1
+
+[targets.evener]
+kind = "evener"
+home = "~/.config/evener"
+role = "primary"
+
+[plugins.linear]
+kind = "catalog"
+[plugins.linear.catalog]
+evener = "linear@claude-plugins-official"
+"#;
+
+    let mut doc = ConfigDoc::from_str(raw).unwrap();
+    let cfg = doc.parsed();
+    assert_eq!(cfg.targets["evener"].kind, TargetKind::Evener);
+    assert_eq!(cfg.targets["evener"].role, TargetRole::Primary);
+    assert_eq!(
+        cfg.targets["evener"].expanded_home(&home),
+        home.join(".config/evener")
+    );
+    match &cfg.plugins["linear"] {
+        PluginSpec::Catalog { catalog, .. } => {
+            assert_eq!(
+                catalog.get(&TargetKind::Evener).map(String::as_str),
+                Some("linear@claude-plugins-official")
+            );
+        }
+        other => panic!("expected Catalog, got {other:?}"),
+    }
+
+    let rendered = doc.to_string();
+    let reparsed = ConfigDoc::from_str(&rendered).unwrap();
+    assert_eq!(reparsed.parsed(), doc.parsed());
+
+    doc.upsert_plugin(
+        "github",
+        &PluginSpec::Catalog {
+            enabled: true,
+            catalog: BTreeMap::from([(
+                TargetKind::Evener,
+                "github@claude-plugins-official".into(),
+            )]),
+            exclude_targets: vec![],
+        },
+    )
+    .unwrap();
+    let rendered_with_github = doc.to_string();
+    let reparsed_with_github = ConfigDoc::from_str(&rendered_with_github).unwrap();
+    assert_eq!(reparsed_with_github.parsed(), doc.parsed());
+}

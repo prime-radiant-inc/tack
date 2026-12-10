@@ -395,12 +395,14 @@ pub fn build_source_protection(
                 harness_managed_roots.push(home.join("plugins"));
                 harness_managed_roots.push(home.join("skills"));
             }
+            TargetKind::Evener => harness_managed_roots.push(home.join("plugins")),
             TargetKind::Kimi => harness_managed_roots.push(home.join("plugins")),
             TargetKind::Qwen => harness_managed_roots.push(home.join("extensions")),
         }
     }
     harness_managed_roots.push(paths.claude_mp_dir.clone());
     harness_managed_roots.push(paths.codex_mp_dir.clone());
+    harness_managed_roots.push(paths.evener_mp_dir.clone());
     harness_managed_roots.push(paths.qwen_sources_dir.clone());
 
     SourceProtection::new(protected_roots, harness_managed_roots)
@@ -1966,7 +1968,10 @@ fn run_phase4_transitions_and_conflicts(
                         match catalog.get(&target_cfg.kind) {
                             None => true,
                             Some(expected_sel) => match target_cfg.kind {
-                                TargetKind::Agy | TargetKind::Claude | TargetKind::Codex => {
+                                TargetKind::Agy
+                                | TargetKind::Claude
+                                | TargetKind::Codex
+                                | TargetKind::Evener => {
                                     catalog_record_selector(&rec) != *expected_sel
                                 }
                                 TargetKind::Kimi | TargetKind::Qwen => {
@@ -3141,28 +3146,18 @@ fn build_converged_active_record(
                             .unwrap_or_else(|| staged_mp.clone())
                     };
                     let is_staged = mp_name == staged_mp;
-                    let mp_owned = working_state
-                        .marketplace(target_id, &mp_name)
-                        .map(|m| m.owned_by_tack)
-                        .unwrap_or_else(|| mp_name.starts_with("tack-"));
-                    let existing_mp_source = working_state
-                        .marketplace(target_id, &mp_name)
-                        .map(|m| m.source.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let mp_source = existing_mp_source.unwrap_or_else(|| {
-                        if is_staged {
-                            paths
-                                .claude_mp_dir
-                                .join(&mp_name)
-                                .to_string_lossy()
-                                .into_owned()
-                        } else {
-                            det.plugin_root.to_string_lossy().into_owned()
-                        }
-                    });
-                    working_state
-                        .acquire_marketplace(target_id, &mp_name, mp_owned, &mp_source, tack_id);
+                    let default_mp_source = if is_staged {
+                        paths.claude_mp_dir.join(&mp_name)
+                    } else {
+                        det.plugin_root.clone()
+                    };
+                    acquire_source_marketplace(
+                        working_state,
+                        target_id,
+                        tack_id,
+                        &mp_name,
+                        default_mp_source,
+                    );
                     (
                         if is_staged {
                             SyncMode::ClaudeStagedLocal
@@ -3193,24 +3188,12 @@ fn build_converged_active_record(
                         ),
                         crate::detect::CodexMode::StagedPlugin => {
                             let mp_name = format!("tack-{tack_id}");
-                            let mp_owned = working_state
-                                .marketplace(target_id, &mp_name)
-                                .map(|m| m.owned_by_tack)
-                                .unwrap_or(true);
-                            let mp_source = working_state
-                                .marketplace(target_id, &mp_name)
-                                .map(|m| m.source.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| {
-                                    paths
-                                        .codex_mp_dir
-                                        .join(&mp_name)
-                                        .to_string_lossy()
-                                        .into_owned()
-                                });
-                            working_state.acquire_marketplace(
-                                target_id, &mp_name, mp_owned, &mp_source, tack_id,
+                            acquire_source_marketplace(
+                                working_state,
+                                target_id,
+                                tack_id,
+                                &mp_name,
+                                paths.codex_mp_dir.join(&mp_name),
                             );
                             (
                                 SyncMode::CodexStagedLocal,
@@ -3224,6 +3207,45 @@ fn build_converged_active_record(
                             )
                         }
                     }
+                }
+                TargetKind::Evener => {
+                    let evener = det.evener.as_ref().unwrap();
+                    let wrapper_mp = format!("tack-{tack_id}");
+                    let scanned_mp = scanned_entries.and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|s| s.native_id == evener.native_name)
+                            .and_then(|s| {
+                                split_optional_selector(&s.selector).map(|(_, mp)| mp.to_string())
+                            })
+                    });
+                    let prev_mp = prev_rec.and_then(|r| r.native_ids.marketplace_id.clone());
+                    let mp_name = scanned_mp
+                        .or(prev_mp)
+                        .or_else(|| evener.local_marketplace_name.clone())
+                        .unwrap_or_else(|| wrapper_mp.clone());
+                    let default_mp_source = if mp_name == wrapper_mp {
+                        paths.evener_mp_dir.join(&mp_name)
+                    } else {
+                        det.plugin_root.clone()
+                    };
+                    acquire_source_marketplace(
+                        working_state,
+                        target_id,
+                        tack_id,
+                        &mp_name,
+                        default_mp_source,
+                    );
+                    (
+                        SyncMode::LiveLink,
+                        NativeIds {
+                            plugin_id: evener.native_name.clone(),
+                            marketplace_id: Some(mp_name),
+                            dir_basename: None,
+                            qwen_extension_id: None,
+                        },
+                        None,
+                    )
                 }
                 TargetKind::Kimi => {
                     let kimi = det.kimi.as_ref().unwrap();
@@ -3288,7 +3310,10 @@ fn build_converged_active_record(
                 None
             };
             if let Some(mp) = mp_opt.as_deref()
-                && matches!(kind, TargetKind::Claude | TargetKind::Codex)
+                && matches!(
+                    kind,
+                    TargetKind::Claude | TargetKind::Codex | TargetKind::Evener
+                )
             {
                 working_state.acquire_marketplace(target_id, mp, false, "", tack_id);
             }
@@ -3313,6 +3338,25 @@ fn build_converged_active_record(
             })
         }
     }
+}
+
+fn acquire_source_marketplace(
+    working_state: &mut TackState,
+    target_id: &str,
+    tack_id: &str,
+    mp_name: &str,
+    default_source: PathBuf,
+) {
+    let existing = working_state.marketplace(target_id, mp_name);
+    let mp_owned = existing
+        .map(|m| m.owned_by_tack)
+        .unwrap_or_else(|| mp_name.starts_with("tack-"));
+    let mp_source = existing
+        .map(|m| m.source.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_source.to_string_lossy().into_owned());
+    working_state.acquire_marketplace(target_id, mp_name, mp_owned, &mp_source, tack_id);
 }
 
 fn validate_target_filters(config: &TackConfig, filter_targets: &[String]) -> Result<()> {

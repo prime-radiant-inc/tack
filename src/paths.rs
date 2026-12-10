@@ -19,6 +19,7 @@ pub struct TackPaths {
     pub worktrees_dir: PathBuf,
     pub claude_mp_dir: PathBuf,
     pub codex_mp_dir: PathBuf,
+    pub evener_mp_dir: PathBuf,
     pub qwen_sources_dir: PathBuf,
 }
 
@@ -58,6 +59,7 @@ impl TackPaths {
             worktrees_dir: data_dir.join("worktrees"),
             claude_mp_dir: data_dir.join("claude-marketplaces"),
             codex_mp_dir: data_dir.join("codex-marketplaces"),
+            evener_mp_dir: data_dir.join("evener-marketplaces"),
             qwen_sources_dir: data_dir.join("qwen-sources"),
             data_dir,
         })
