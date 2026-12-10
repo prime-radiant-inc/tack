@@ -1410,6 +1410,9 @@ fn cmd_rm(user_home: &Path, paths: &TackPaths, args: RmArgs) -> Result<ExitCode>
         for notice in state.take_notices() {
             println!("note: {notice}");
         }
+        for warn in state.take_warnings() {
+            eprintln!("warning: {warn}");
+        }
         match unwire_res {
             Ok(()) => {
                 state.checkpoint_record(&paths.state_path, &target_id, &args.tack_id, None)?;

@@ -1784,7 +1784,7 @@ fn warn_if_workspace_overrides(
         let src_desc = install_meta
             .and_then(|m| m.source.as_deref())
             .unwrap_or("<unknown>");
-        ctx.state.push_notice(format!(
+        ctx.state.push_warning(format!(
             "migrating legacy Qwen extension `{native_name}` (from `{src_desc}`) drops custom workspaceOverrides recorded in {}",
             store_path.display()
         ));

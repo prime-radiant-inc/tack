@@ -106,6 +106,8 @@ pub struct TackState {
     pub records: BTreeMap<String, BTreeMap<String, PluginRecord>>,
     #[serde(skip)]
     runtime_notices: Vec<String>,
+    #[serde(skip)]
+    runtime_warnings: Vec<String>,
 }
 
 impl PartialEq for TackState {
@@ -130,6 +132,7 @@ impl TackState {
             marketplaces: BTreeMap::new(),
             records: BTreeMap::new(),
             runtime_notices: Vec::new(),
+            runtime_warnings: Vec::new(),
         }
     }
 
@@ -141,6 +144,16 @@ impl TackState {
     /// Drain and return all accumulated ephemeral runtime notices.
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.runtime_notices)
+    }
+
+    /// Record an ephemeral runtime warning emitted during an adapter operation.
+    pub fn push_warning(&mut self, msg: impl Into<String>) {
+        self.runtime_warnings.push(msg.into());
+    }
+
+    /// Drain and return all accumulated ephemeral runtime warnings.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.runtime_warnings)
     }
 
     /// Load an existing state file at `state_path` or return a fresh `TackState` if absent.
@@ -410,15 +423,20 @@ mod tests {
         let mut a = TackState::load_or_new(&state_path, &cfg_path).unwrap();
         let b = a.clone();
         a.push_notice("Kimi Code is running");
+        a.push_warning("drops custom workspaceOverrides");
         assert_eq!(a, b);
 
         a.save(&state_path).unwrap();
         let raw = std::fs::read_to_string(&state_path).unwrap();
         assert!(!raw.contains("runtime_notices"), "{raw}");
+        assert!(!raw.contains("runtime_warnings"), "{raw}");
         assert!(!raw.contains("Kimi Code is running"), "{raw}");
+        assert!(!raw.contains("drops custom workspaceOverrides"), "{raw}");
 
         assert_eq!(a.take_notices(), vec!["Kimi Code is running"]);
         assert!(a.take_notices().is_empty());
+        assert_eq!(a.take_warnings(), vec!["drops custom workspaceOverrides"]);
+        assert!(a.take_warnings().is_empty());
 
         let reloaded = TackState::load_or_new(&state_path, &cfg_path).unwrap();
         assert_eq!(reloaded, a);

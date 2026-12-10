@@ -5289,7 +5289,7 @@ fn test_cli_sync_output_up_to_date_with_warnings_and_clean_non_tty() {
 
 #[test]
 fn test_reconcile_sync_drains_kimi_running_notice_and_emits_clone_progress() {
-    // 1. Kimi running-process notices emitted during wire/set_enabled/unwire land in report.warnings.
+    // 1. Kimi running-process notices emitted during wire/set_enabled/unwire land in report.notices.
     let env = TestEnv::new();
     init_all_default_targets(&env);
     create_portable_git_plugin(&env, "projects/devkit", "devkit", None, true);

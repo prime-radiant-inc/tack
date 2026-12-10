@@ -2230,7 +2230,7 @@ fn run_phase4_transitions_and_conflicts(
             };
             progress.update(&format!("Unwiring {tack_id} from {target_id}..."));
             let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, &rec);
-            report.notices.extend(working_state.take_notices());
+            drain_adapter_messages(working_state, report);
             match res {
                 Ok(()) => {
                     working_state.checkpoint_record(
@@ -2744,10 +2744,11 @@ fn run_phase5_convergence(
                 }
             };
 
-            if status == TargetStatus::HookApprovalNeeded {
-                report.notices.push(format!(
-                    "{target_id}: approve hooks for `{tack_id}` in Codex TUI"
-                ));
+            if status == TargetStatus::HookApprovalNeeded && desired_enabled {
+                push_unique_message(
+                    &mut report.notices,
+                    format!("{target_id}: approve hooks for `{tack_id}` in Codex TUI"),
+                );
             }
 
             match status {
@@ -3102,7 +3103,7 @@ fn execute_wire_step(
             )
         }
     };
-    report.notices.extend(working_state.take_notices());
+    drain_adapter_messages(working_state, report);
 
     match res {
         Ok(rec) => {
@@ -3195,7 +3196,7 @@ fn execute_set_enabled_step(
         prev_rec,
         enabled,
     );
-    report.notices.extend(working_state.take_notices());
+    drain_adapter_messages(working_state, report);
 
     match res {
         Ok(rec) => {
@@ -3280,7 +3281,7 @@ fn execute_unwire_step(
     };
 
     let res = adapter.unwire(&mut adapter_ctx, target_id, &home, tack_id, rec);
-    report.notices.extend(working_state.take_notices());
+    drain_adapter_messages(working_state, report);
 
     match res {
         Ok(()) => {
@@ -4148,6 +4149,21 @@ fn new_backup_session(backups_dir: &Path) -> Result<BackupSession> {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn drain_adapter_messages(state: &mut TackState, report: &mut SyncReport) {
+    for notice in state.take_notices() {
+        push_unique_message(&mut report.notices, notice);
+    }
+    for warn in state.take_warnings() {
+        push_unique_message(&mut report.warnings, warn);
+    }
+}
+
+fn push_unique_message(dest: &mut Vec<String>, msg: String) {
+    if !dest.iter().any(|existing| existing == &msg) {
+        dest.push(msg);
+    }
 }
 
 fn record_target_error(report: &mut SyncReport, target_id: &str, msg: &str) {
